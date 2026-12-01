@@ -64,7 +64,7 @@ double hmix(uint32_t a, uint32_t b, uint32_t c);
 #else
 #define TMAP_EXPORT __attribute__((visibility("default")))
 #endif
-#define TMAP_VERSION 10
+#define TMAP_VERSION 11
 
 // C ABI (MiniFFI: integers and pointers only, <= 10 args; returns are numbers)
 // ip = int32[8] {buf_w, h, frame_w, k, sid, frame, src_x, flags}: rgba = buf_w x h pixels holding the frame at x = src_x
@@ -103,4 +103,11 @@ TMAP_EXPORT int tmap_map_start(int map, int frame);
 TMAP_EXPORT int tmap_map_ready(int map, uint8_t* out);           // nf bytes, 1 = frame readable with tmap_map_cell
 TMAP_EXPORT int tmap_map_cell(int map, int frame, int32_t* io);  // io int32[14], 14 not built yet, 15 gone (wait for the blob)
 TMAP_EXPORT int tmap_map_cell_read(int map, int frame, int kind, uint8_t* out);  // kind 0 map, 1 facet, 2 aux
+// v11: sprite sheet read (PNG decode, frame cut, picture key, frame-0 brightness spread) on a worker, frames handed to a map
+TMAP_EXPORT int tmap_prep_new(const int32_t* ip, const char* path, const int32_t* tab, const double* lut);
+TMAP_EXPORT int tmap_prep_poll(int prep, uint8_t* out);           // 0 running, 1 done, >= 11 error; out int32[4]
+TMAP_EXPORT int tmap_prep_lum(int prep, uint8_t* out);
+TMAP_EXPORT int tmap_prep_frame(int prep, int frame, uint8_t* out);
+TMAP_EXPORT int tmap_map_take(int map, int prep);                 // instead of tmap_map_add for every frame
+TMAP_EXPORT int tmap_prep_free(int prep);
 }

@@ -3347,12 +3347,359 @@ static void drop_inputs(Map& m) {
   std::vector<int16_t>().swap(m.dv0); std::vector<uint8_t>().swap(m.ok0);
 }
 
+// ---- v11: the sprite sheet read on a worker (PNG decode, frame cut, picture key, frame-0 brightness spread),
+// as the game's Ruby load_sheet / hash_frames / ARCTeraBodyLum did on the main thread
+namespace png {
+struct Bits {
+  const uint8_t* p = nullptr; size_t n = 0, i = 0; uint64_t buf = 0; int cnt = 0; size_t over = 0;
+  inline void need(int k) {
+    while (cnt < k) {
+      uint64_t b = 0;
+      if (i < n) b = p[i++]; else over++;
+      buf |= b << cnt; cnt += 8;
+    }
+  }
+  inline uint32_t get(int k) { if (k == 0) return 0; need(k); uint32_t v = (uint32_t)(buf & ((1ull << k) - 1)); buf >>= k; cnt -= k; return v; }
+};
+static const int FAST = 10;
+struct Huff {
+  uint16_t fast[1 << FAST];
+  uint16_t count[16];
+  uint16_t sym[320];
+  bool build(const uint8_t* len, int n) {
+    std::memset(count, 0, sizeof(count)); std::memset(fast, 0, sizeof(fast));
+    for (int s = 0; s < n; s++) count[len[s]]++;
+    count[0] = 0;
+    int left = 1;
+    for (int l = 1; l < 16; l++) { left <<= 1; left -= count[l]; if (left < 0) return false; }
+    uint16_t offs[16]; offs[1] = 0;
+    for (int l = 1; l < 15; l++) offs[l + 1] = offs[l] + count[l];
+    for (int s = 0; s < n; s++) if (len[s]) sym[offs[len[s]]++] = (uint16_t)s;
+    int code = 0, idx = 0;
+    for (int l = 1; l <= FAST; l++) {
+      for (int c = 0; c < count[l]; c++, code++) {
+        int r = 0;
+        for (int b = 0; b < l; b++) r |= ((code >> b) & 1) << (l - 1 - b);
+        for (int j = r; j < (1 << FAST); j += 1 << l) fast[j] = (uint16_t)((sym[idx + c] << 4) | l);
+      }
+      idx += count[l];
+      code <<= 1;
+    }
+    return true;
+  }
+};
+static int decode(Bits& b, const Huff& h) {
+  b.need(FAST);
+  const uint16_t e = h.fast[b.buf & ((1u << FAST) - 1)];
+  if (e) { b.buf >>= (e & 15); b.cnt -= (e & 15); return e >> 4; }
+  int code = 0, first = 0, index = 0;
+  for (int l = 1; l < 16; l++) {
+    code |= (int)b.get(1);
+    const int c = h.count[l];
+    if (code - c < first) return h.sym[index + (code - first)];
+    index += c; first += c; first <<= 1; code <<= 1;
+  }
+  return -1;
+}
+static const uint16_t LBASE[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+static const uint8_t LEXT[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+static const uint16_t DBASE[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+static const uint8_t DEXT[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+// zlib stream -> exactly cap bytes (more output or a broken stream is an error)
+static bool inflate(const uint8_t* src, size_t n, std::vector<uint8_t>& out, size_t cap) {
+  if (n < 2 || (src[0] & 15) != 8 || (src[1] & 0x20) || ((src[0] << 8) | src[1]) % 31) return false;
+  Bits b; b.p = src + 2; b.n = n - 2;
+  out.resize(cap);
+  size_t o = 0;
+  Huff lh, dh;
+  bool last = false;
+  while (!last) {
+    last = b.get(1) != 0;
+    const uint32_t type = b.get(2);
+    if (type == 0) {
+      b.buf >>= (b.cnt & 7); b.cnt -= (b.cnt & 7);
+      const uint32_t len = b.get(16), nlen = b.get(16);
+      if ((len ^ 0xffff) != nlen || o + len > cap) return false;
+      for (uint32_t k = 0; k < len; k++) out[o++] = (uint8_t)b.get(8);
+      if (b.over) return false;
+      continue;
+    }
+    if (type == 1) {
+      uint8_t l[320];
+      for (int s = 0; s < 144; s++) l[s] = 8;
+      for (int s = 144; s < 256; s++) l[s] = 9;
+      for (int s = 256; s < 280; s++) l[s] = 7;
+      for (int s = 280; s < 288; s++) l[s] = 8;
+      lh.build(l, 288);
+      for (int s = 0; s < 30; s++) l[s] = 5;
+      dh.build(l, 30);
+    } else if (type == 2) {
+      const int hlit = (int)b.get(5) + 257, hdist = (int)b.get(5) + 1, hclen = (int)b.get(4) + 4;
+      static const uint8_t ORD[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+      uint8_t cl[19] = {0};
+      for (int k = 0; k < hclen; k++) cl[ORD[k]] = (uint8_t)b.get(3);
+      Huff ch;
+      if (!ch.build(cl, 19)) return false;
+      uint8_t l[320] = {0};
+      int k = 0;
+      while (k < hlit + hdist) {
+        const int s = decode(b, ch);
+        if (s < 0) return false;
+        if (s < 16) { l[k++] = (uint8_t)s; continue; }
+        int rep = 0; uint8_t v = 0;
+        if (s == 16) { if (k == 0) return false; v = l[k - 1]; rep = 3 + (int)b.get(2); }
+        else if (s == 17) rep = 3 + (int)b.get(3);
+        else rep = 11 + (int)b.get(7);
+        if (k + rep > hlit + hdist) return false;
+        while (rep--) l[k++] = v;
+      }
+      if (l[256] == 0 || !lh.build(l, hlit) || !dh.build(l + hlit, hdist)) return false;
+    } else return false;
+    for (;;) {
+      if (b.over > 8) return false;
+      const int s = decode(b, lh);
+      if (s < 0) return false;
+      if (s < 256) { if (o >= cap) return false; out[o++] = (uint8_t)s; continue; }
+      if (s == 256) break;
+      const int li = s - 257;
+      if (li >= 29) return false;
+      const size_t len = LBASE[li] + b.get(LEXT[li]);
+      const int ds = decode(b, dh);
+      if (ds < 0 || ds >= 30) return false;
+      const size_t dist = DBASE[ds] + b.get(DEXT[ds]);
+      if (dist > o || o + len > cap) return false;
+      uint8_t* d = &out[o]; const uint8_t* q = d - dist;
+      for (size_t k = 0; k < len; k++) d[k] = q[k];
+      o += len;
+    }
+  }
+  return o == cap && b.over <= 8;
+}
+static inline uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+// RGBA8 as the engine's Bitmap#raw_data gives it. 0 ok, 21 cannot read, 22 not a PNG this reads (APNG, interlace, 16 bit ...)
+static int read_rgba(const std::string& path, std::vector<uint8_t>& rgba, int& w, int& h) {
+  std::vector<uint8_t> f;
+  {
+    FILE* fp = fopen8(path, "rb");
+    if (!fp) return 21;
+    std::fseek(fp, 0, SEEK_END); const long sz = std::ftell(fp); std::fseek(fp, 0, SEEK_SET);
+    if (sz < 33 || sz > (1L << 30)) { std::fclose(fp); return 21; }
+    f.resize((size_t)sz);
+    const bool ok = std::fread(f.data(), 1, f.size(), fp) == f.size();
+    std::fclose(fp);
+    if (!ok) return 21;
+  }
+  static const uint8_t SIG[8] = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
+  if (std::memcmp(f.data(), SIG, 8) != 0) return 22;
+  int bd = 0, ct = 0, il = 0;
+  uint8_t pal[256][4];
+  for (int i = 0; i < 256; i++) { pal[i][0] = pal[i][1] = pal[i][2] = 0; pal[i][3] = 255; }
+  int npal = 0;
+  bool key = false; uint16_t kr = 0, kg = 0, kb = 0;
+  std::vector<uint8_t> idat;
+  w = h = 0;
+  size_t i = 8;
+  bool hdr = false, end = false;
+  while (i + 12 <= f.size() && !end) {
+    const uint32_t len = be32(&f[i]);
+    if (len > f.size() - i - 12) return 22;
+    const uint8_t* t = &f[i + 4]; const uint8_t* d = &f[i + 8];
+    if (!std::memcmp(t, "IHDR", 4)) {
+      if (len < 13) return 22;
+      w = (int)be32(d); h = (int)be32(d + 4); bd = d[8]; ct = d[9]; il = d[12];
+      if (d[10] != 0 || d[11] != 0) return 22;
+      hdr = true;
+    } else if (!std::memcmp(t, "PLTE", 4)) {
+      npal = (int)std::min<uint32_t>(len / 3, 256);
+      for (int k = 0; k < npal; k++) { pal[k][0] = d[k * 3]; pal[k][1] = d[k * 3 + 1]; pal[k][2] = d[k * 3 + 2]; }
+    } else if (!std::memcmp(t, "tRNS", 4)) {
+      if (ct == 3) { for (uint32_t k = 0; k < len && k < 256; k++) pal[k][3] = d[k]; }
+      else if (ct == 2 && len >= 6) { key = true; kr = (uint16_t)((d[0] << 8) | d[1]); kg = (uint16_t)((d[2] << 8) | d[3]); kb = (uint16_t)((d[4] << 8) | d[5]); }
+      else if (ct == 0 && len >= 2) { key = true; kr = kg = kb = (uint16_t)((d[0] << 8) | d[1]); }
+    } else if (!std::memcmp(t, "IDAT", 4)) {
+      idat.insert(idat.end(), d, d + len);
+    } else if (!std::memcmp(t, "acTL", 4)) {
+      return 22;
+    } else if (!std::memcmp(t, "IEND", 4)) {
+      end = true;
+    }
+    i += 12 + (size_t)len;
+  }
+  if (!hdr || w <= 0 || h <= 0 || w > 16384 || h > 16384 || il != 0 || idat.empty()) return 22;
+  int ch = 0;
+  if (ct == 6 && bd == 8) ch = 4;
+  else if (ct == 2 && bd == 8) ch = 3;
+  else if (ct == 4 && bd == 8) ch = 2;
+  else if (ct == 0 && bd == 8) ch = 1;
+  else if (ct == 3 && (bd == 1 || bd == 2 || bd == 4 || bd == 8)) ch = 1;
+  else return 22;
+  if (ct == 3 && npal == 0) return 22;
+  const size_t stride = ((size_t)w * ch * bd + 7) / 8, bpp = std::max<size_t>(1, (size_t)ch * bd / 8);
+  std::vector<uint8_t> raw;
+  if (!inflate(idat.data(), idat.size(), raw, (stride + 1) * (size_t)h)) return 22;
+  std::vector<uint8_t>().swap(idat);
+  std::vector<uint8_t> prev(stride, 0);
+  rgba.assign((size_t)w * h * 4, 0);
+  for (int y = 0; y < h; y++) {
+    uint8_t* r = &raw[(size_t)y * (stride + 1)];
+    const int ft = r[0]; uint8_t* c = r + 1;
+    switch (ft) {
+      case 0: break;
+      case 1: for (size_t x = bpp; x < stride; x++) c[x] = (uint8_t)(c[x] + c[x - bpp]); break;
+      case 2: for (size_t x = 0; x < stride; x++) c[x] = (uint8_t)(c[x] + prev[x]); break;
+      case 3:
+        for (size_t x = 0; x < stride; x++) c[x] = (uint8_t)(c[x] + (((x >= bpp ? c[x - bpp] : 0) + prev[x]) >> 1));
+        break;
+      case 4:
+        for (size_t x = 0; x < stride; x++) {
+          const int a = x >= bpp ? c[x - bpp] : 0, b = prev[x], cc = x >= bpp ? prev[x - bpp] : 0;
+          const int p = a + b - cc, pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - cc);
+          c[x] = (uint8_t)(c[x] + ((pa <= pb && pa <= pc) ? a : (pb <= pc ? b : cc)));
+        }
+        break;
+      default: return 22;
+    }
+    uint8_t* o = &rgba[(size_t)y * w * 4];
+    for (int x = 0; x < w; x++, o += 4) {
+      if (ct == 6) { std::memcpy(o, c + (size_t)x * 4, 4); continue; }
+      if (ct == 2) {
+        const uint8_t* s = c + (size_t)x * 3;
+        o[0] = s[0]; o[1] = s[1]; o[2] = s[2];
+        o[3] = (key && s[0] == kr && s[1] == kg && s[2] == kb) ? 0 : 255;
+        continue;
+      }
+      if (ct == 4) { o[0] = o[1] = o[2] = c[(size_t)x * 2]; o[3] = c[(size_t)x * 2 + 1]; continue; }
+      if (ct == 0) { const uint8_t g = c[x]; o[0] = o[1] = o[2] = g; o[3] = (key && g == kr) ? 0 : 255; continue; }
+      const int bit = x * bd;
+      const int idx = bd == 8 ? c[x] : (c[bit >> 3] >> (8 - bd - (bit & 7))) & ((1 << bd) - 1);
+      std::memcpy(o, pal[idx], 4);
+    }
+    std::memcpy(prev.data(), c, stride);
+  }
+  return 0;
+}
+}  // namespace png
+
+// the Ruby crc of tmap_hash: RGBA with fully transparent pixels as 0, continued from seed
+static uint32_t key_crc(const uint8_t* p, size_t npx, uint32_t seed) {
+  const uint32_t* tab = crc_table();
+  uint32_t c = ~seed;
+  for (size_t i = 0; i < npx; i++, p += 4) {
+    uint8_t q[4] = {0, 0, 0, 0};
+    if (p[3]) std::memcpy(q, p, 4);
+    for (int j = 0; j < 4; j++) c = tab[(c ^ q[j]) & 0xFF] ^ (c >> 8);
+  }
+  return ~c;
+}
+// ARCTeraBodyLum inputs of frame 0: opaque px (alpha > 127) grouped by colour -> {f64 linear luminance (the game's sRGB table,
+// same sum order), i32 px, i32 px with all 12 neighbours opaque}; the game does the cube root (its own libm) and the spread
+static void lum_list(const uint8_t* f, int fw, int fh, const double* lut, std::vector<uint8_t>& out, int& span) {
+  static const int NB[12][2] = {{0, 1}, {0, -1}, {1, 0}, {-1, 0}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}, {0, 2}, {0, -2}, {2, 0}, {-2, 0}};
+  std::vector<uint32_t> keys;
+  int x0 = fw, x1 = -1, y0 = fh, y1 = -1;
+  for (int y = 0; y < fh; y++)
+    for (int x = 0; x < fw; x++) {
+      const uint8_t* p = f + ((size_t)y * fw + x) * 4;
+      if (p[3] <= 127) continue;
+      x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
+      bool in = true;
+      for (int k = 0; k < 12 && in; k++) {
+        const int xx = x + NB[k][0], yy = y + NB[k][1];
+        if (xx < 0 || yy < 0 || xx >= fw || yy >= fh || f[((size_t)yy * fw + xx) * 4 + 3] <= 127) in = false;
+      }
+      keys.push_back(((uint32_t)p[0] << 17) | ((uint32_t)p[1] << 9) | ((uint32_t)p[2] << 1) | (in ? 1u : 0u));
+    }
+  std::sort(keys.begin(), keys.end());
+  out.clear();
+  for (size_t i = 0; i < keys.size();) {
+    const uint32_t c = keys[i] >> 1;
+    int32_t all = 0, inner = 0;
+    while (i < keys.size() && (keys[i] >> 1) == c) { all++; inner += (int32_t)(keys[i] & 1); i++; }
+    const double yl = lut[(c >> 16) & 255] * 0.212671 + lut[(c >> 8) & 255] * 0.715160 + lut[c & 255] * 0.072169;
+    uint8_t e[16];
+    std::memcpy(e, &yl, 8); std::memcpy(e + 8, &all, 4); std::memcpy(e + 12, &inner, 4);
+    out.insert(out.end(), e, e + 16);
+  }
+  span = x1 < 0 ? 0 : std::max(x1 - x0 + 1, y1 - y0 + 1);
+}
+
+struct Prep {
+  int id = 0, bw = 0, bh = 0, fw = 0, fh = 0, nf = 0;
+  std::string path;
+  std::vector<int32_t> tab;  // x, y, w, h, ox, oy per frame (empty = frames side by side)
+  double lut[256];
+  std::atomic<int> state{0};  // 1 queued, 2 reading, 4 done, >= 11 error
+  std::atomic<bool> cancel{false};
+  std::mutex fm;               // frames against tmap_map_take
+  bool taken = false;
+  std::vector<uint8_t> frames;
+  uint32_t crc = 0;
+  int span = 0;
+  std::vector<uint8_t> lum;    // lum_list entries
+  ~Prep() { mem_add(-(long long)frames.size()); }
+};
+// 0 ok, 21/22 file, 23 size not as given, 24 cell outside the sheet or frame
+static int run_prep(Prep& p) {
+  std::vector<uint8_t> img;
+  int w = 0, h = 0;
+  const int r = png::read_rgba(p.path, img, w, h);
+  if (r) return r;
+  if (w != p.bw || h != p.bh) return 23;
+  mem_add((long long)img.size());
+  const size_t fs = (size_t)p.fw * p.fh * 4;
+  std::vector<uint8_t> fr;
+  int err = 0;
+  try { fr.assign(fs * p.nf, 0); } catch (...) { err = 19; }
+  for (int i = 0; i < p.nf && !err && !p.cancel.load(); i++) {
+    uint8_t* d = &fr[fs * i];
+    if (!p.tab.empty()) {
+      const int32_t* c = &p.tab[(size_t)i * 6];
+      const int x = c[0], y = c[1], cw = c[2], ch = c[3], ox = c[4], oy = c[5];
+      if (cw <= 0 || ch <= 0) continue;
+      if (x < 0 || y < 0 || ox < 0 || oy < 0 || x + cw > w || y + ch > h || ox + cw > p.fw || oy + ch > p.fh) { err = 24; break; }
+      for (int r2 = 0; r2 < ch; r2++) std::memcpy(d + ((size_t)(oy + r2) * p.fw + ox) * 4, &img[((size_t)(y + r2) * w + x) * 4], (size_t)cw * 4);
+    } else {
+      const int cw = std::min(p.fw, w - i * p.fw);
+      if (cw <= 0 || p.fh > h) { err = 24; break; }
+      for (int r2 = 0; r2 < p.fh; r2++) std::memcpy(d + (size_t)r2 * p.fw * 4, &img[((size_t)r2 * w + (size_t)i * p.fw) * 4], (size_t)cw * 4);
+    }
+  }
+  mem_add(-(long long)img.size());
+  std::vector<uint8_t>().swap(img);
+  if (err) return err;
+  if (p.cancel.load()) return 0;
+  uint32_t c = 0;
+  for (int i = 0; i < p.nf; i++) c = key_crc(&fr[fs * i], (size_t)p.fw * p.fh, c);
+  lum_list(fr.data(), p.fw, p.fh, p.lut, p.lum, p.span);
+  p.crc = c;
+  mem_add((long long)fr.size());
+  { std::lock_guard<std::mutex> lk(p.fm); p.frames.swap(fr); }
+  return 0;
+}
+
 struct Pool {
   std::mutex mu;
   std::condition_variable cv;
   std::deque<std::shared_ptr<Map>> q;
   std::vector<std::pair<int, std::shared_ptr<Map>>> table;
+  std::deque<std::shared_ptr<Prep>> pq;
+  std::vector<std::pair<int, std::shared_ptr<Prep>>> ptable;
   int started = 0, limit = 0, next_id = 1;
+  std::shared_ptr<Prep> pfind(int id) {
+    for (auto& e : ptable) if (e.first == id) return e.second;
+    return nullptr;
+  }
+  // sheets to read go before every map task (they gate the first glass)
+  bool pick_prep(int wi, std::shared_ptr<Prep>& p) {
+    if (wi >= limit) return false;
+    while (!pq.empty()) {
+      std::shared_ptr<Prep> x = pq.front(); pq.pop_front();
+      if (x->cancel.load() || x->state.load() != 1) continue;
+      x->state = 2; p = x;
+      return true;
+    }
+    return false;
+  }
   std::shared_ptr<Map> find(int id) {
     for (auto& e : table) if (e.first == id) return e.second;
     return nullptr;
@@ -3487,10 +3834,16 @@ struct Pool {
   void worker(int wi) {
     lower_priority();
     for (;;) {
-      std::shared_ptr<Map> b; int kind = 0, f = 0;
+      std::shared_ptr<Map> b; std::shared_ptr<Prep> pr; int kind = 0, f = 0;
       {
         std::unique_lock<std::mutex> lk(mu);
-        while (!pick(wi, b, kind, f)) cv.wait(lk);
+        while (!pick_prep(wi, pr) && !pick(wi, b, kind, f)) cv.wait(lk);
+      }
+      if (pr) {
+        int r = 19;
+        try { r = run_prep(*pr); } catch (...) {}
+        pr->state = r ? r : 4;
+        continue;
       }
       try {
         if (kind == 1) check(*b);
@@ -3668,6 +4021,118 @@ TMAP_EXPORT int tmap_map_read(int h, int off, int len, uint8_t* out) {
   if ((size_t)off + (size_t)len > m->blob.size()) return 13;
   std::memcpy(out, m->blob.data() + off, len);
   return 0;
+}
+// v11: the sprite sheet read, cut and measured on a worker. ip = int32[8] {sheet w, h, frame_w, frame_h, nf, cells (0 = frames
+// side by side, else nf), threads (0 = cores-2), 0}; path = PNG file (UTF-8); tab = int32[nf*6] {x, y, w, h, ox, oy} or null;
+// lut = double[256] sRGB -> linear (the game's table). handle > 0, 0 = refused
+TMAP_EXPORT int tmap_prep_new(const int32_t* ip, const char* path, const int32_t* tab, const double* lut) {
+  using namespace tmap::mp;
+  try {
+    if (!ip || !path || !lut) return 0;
+    const int bw = ip[0], bh = ip[1], fw = ip[2], fh = ip[3], nf = ip[4];
+    if (bw <= 0 || bh <= 0 || fw <= 0 || fh <= 0 || nf <= 0 || nf > 4096 || fw > 8192 || fh > 8192) return 0;
+    if (ip[5] != 0 && (ip[5] != nf || !tab)) return 0;
+    if ((int64_t)fw * fh * 4 * nf > (1LL << 30)) return 0;
+    auto p = std::make_shared<Prep>();
+    p->bw = bw; p->bh = bh; p->fw = fw; p->fh = fh; p->nf = nf; p->path = path;
+    if (ip[5]) p->tab.assign(tab, tab + (size_t)nf * 6);
+    std::memcpy(p->lut, lut, sizeof(p->lut));
+    Pool& P = pool();
+    {
+      std::lock_guard<std::mutex> lk(P.mu);
+      if (!P.ensure(ip[6])) return 0;
+      p->id = P.next_id; P.next_id = P.next_id >= 0x3fffffff ? 1 : P.next_id + 1;
+      p->state = 1;
+      P.ptable.push_back({p->id, p});
+      P.pq.push_back(p);
+    }
+    P.cv.notify_all();
+    return p->id;
+  } catch (...) { return 0; }
+}
+// 0 running, 1 done, >= 11 error (21 file, 22 PNG not read here, 23 size, 24 cells). out = int32[4] {picture key crc,
+// opaque box longer side, frame-0 colour count (tmap_prep_lum entries), 0}
+TMAP_EXPORT int tmap_prep_poll(int h, uint8_t* out) {
+  using namespace tmap::mp;
+  Pool& P = pool();
+  std::shared_ptr<Prep> p;
+  { std::lock_guard<std::mutex> lk(P.mu); p = P.pfind(h); }
+  if (!p) return 11;
+  const int st = p->state.load();
+  if (st >= 11) return st;
+  if (st != 4) return 0;
+  if (out) {
+    int32_t v[4] = {(int32_t)p->crc, p->span, (int32_t)(p->lum.size() / 16), 0};
+    std::memcpy(out, v, 16);
+  }
+  return 1;
+}
+// frame 0's opaque colours: 16 bytes each {f64 linear luminance, i32 px, i32 inner px} (ARCTeraBodyLum)
+TMAP_EXPORT int tmap_prep_lum(int h, uint8_t* out) {
+  using namespace tmap::mp;
+  Pool& P = pool();
+  std::shared_ptr<Prep> p;
+  { std::lock_guard<std::mutex> lk(P.mu); p = P.pfind(h); }
+  if (!p) return 11;
+  if (p->state.load() != 4) return 14;
+  if (!p->lum.empty()) { if (!out) return 11; std::memcpy(out, p->lum.data(), p->lum.size()); }
+  return 0;
+}
+// a frame's RGBA (frame_w*frame_h*4) after the read; 14 not read yet, 15 handed to a map
+TMAP_EXPORT int tmap_prep_frame(int h, int f, uint8_t* out) {
+  using namespace tmap::mp;
+  if (!out) return 11;
+  Pool& P = pool();
+  std::shared_ptr<Prep> p;
+  { std::lock_guard<std::mutex> lk(P.mu); p = P.pfind(h); }
+  if (!p) return 11;
+  if (f < 0 || f >= p->nf) return 13;
+  if (p->state.load() != 4) return 14;
+  std::lock_guard<std::mutex> lk(p->fm);
+  if (p->taken) return 15;
+  const size_t fs = (size_t)p->fw * p->fh * 4;
+  std::memcpy(out, &p->frames[fs * f], fs);
+  return 0;
+}
+// all frames of a read sheet into a map still collecting (instead of tmap_map_add per frame); the sheet keeps no frames
+TMAP_EXPORT int tmap_map_take(int h, int ph) {
+  using namespace tmap::mp;
+  Pool& P = pool();
+  std::shared_ptr<Map> m; std::shared_ptr<Prep> p;
+  { std::lock_guard<std::mutex> lk(P.mu); m = P.find(h); p = P.pfind(ph); }
+  if (!m || !p) return 11;
+  if (m->state.load() != 0 || p->state.load() != 4 || p->fw != m->fw || p->fh != m->fh || p->nf != m->nf) return 13;
+  std::lock_guard<std::mutex> lk(p->fm);
+  if (p->taken || p->frames.size() != m->frames.size()) return 13;
+  m->frames.swap(p->frames);
+  mem_add(-(long long)p->frames.size());
+  std::vector<uint8_t>().swap(p->frames);
+  p->taken = true;
+  for (auto& v : m->have) v = 1;
+  return 0;
+}
+TMAP_EXPORT int tmap_prep_free(int h) {
+  using namespace tmap::mp;
+  Pool& P = pool();
+  std::shared_ptr<Prep> p;
+  {
+    std::lock_guard<std::mutex> lk(P.mu);
+    for (size_t i = 0; i < P.ptable.size(); i++)
+      if (P.ptable[i].first == h) { p = P.ptable[i].second; p->cancel = true; P.ptable.erase(P.ptable.begin() + i); break; }
+  }
+  return p ? 0 : 11;
+}
+// check (game test): the PNG read alone
+TMAP_EXPORT int tm_png(const char* path, int32_t* wh, uint8_t* out, int cap) {
+  try {
+    std::vector<uint8_t> img; int w = 0, h = 0;
+    const int r = tmap::mp::png::read_rgba(path ? path : "", img, w, h);
+    if (wh) { wh[0] = w; wh[1] = h; }
+    if (r) return r;
+    if (!out || cap < (int64_t)img.size()) return 16;
+    std::memcpy(out, img.data(), img.size());
+    return 0;
+  } catch (...) { return 19; }
 }
 // cancels if still running
 TMAP_EXPORT int tmap_map_free(int h) {
