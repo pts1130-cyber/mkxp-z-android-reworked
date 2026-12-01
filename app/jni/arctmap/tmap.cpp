@@ -2355,10 +2355,11 @@ TMAP_EXPORT void tm_resize_lin(const float* s, int sw, int sh, float* d, int dw,
 //              A = 0 keep original, 1 facet without a frame-0 facet, 2..255 frame-0 facet level
 //   facet pixel: four bytes of facet hashes (frame-0 facet ids), 0 = none
 //   aux pixel (sprite resolution, body box + 1): R = edge distance x16, G = max distance within 6 px x16, B,A = outward normal x127+128
-// Cache file: "TBC1" u32 TMAP_VERSION u32 key u32 blob_len u32 crc(blob) | blob as runs of 32-bit pixels
+// Cache file: "TBC1" u32 CACHE_VER u32 key u32 blob_len u32 crc(blob) | blob as runs of 32-bit pixels
 //   (u32 n: bit31 set = n&0x7fffffff copies of the next pixel, else n literal pixels)
 namespace tmap { namespace mp {
 static const int MARGIN = 1, MAX_SIDE = 4096;
+static const uint32_t CACHE_VER = 9;  // map bytes unchanged since v9, so those cache files stay valid
 static std::atomic<long long> g_mem{0}, g_peak{0};
 static void mem_add(long long d) {
   long long v = g_mem.fetch_add(d) + d, p = g_peak.load();
@@ -2376,7 +2377,19 @@ struct Map {
   std::atomic<int> state{0};  // 0 collecting, 1 queued, 2 cache check, 3 frames, 4 done, >= 11 error
   std::atomic<int> done{0};
   std::atomic<int> hit{0};
-  int next = 0;               // next frame to hand out (under Pool::mu)
+  int start = 0;              // frame shown now: built first, then the others in playback order
+  std::vector<int> order;     // frames to build, in hand-out order
+  int phase = 0;              // 0 frame maps, 1 still masks, 2 despike, then the serial end (pack)
+  int given = 0, ntask = 0;   // tasks of this phase handed out / in all (under Pool::mu)
+  std::atomic<int> fin{0};    // tasks of this phase finished
+  std::unique_ptr<std::atomic<uint8_t>[]> ready;  // frame's own map read to tmap_map_cell (before the passes over all frames)
+  std::mutex dm;              // drafts (px, fpx, apx of ready frames) against the passes that change and free them
+  bool drafts_gone = false;
+  int32_t med_sum = 0, med_n = 0;  // frame-0 facet level median (sum of the two middle levels, count)
+  std::vector<std::vector<uint8_t>> sm;  // still from f - 1 to f
+  std::vector<uint8_t> link;             // still from the last frame to frame 0
+  struct Fix { uint32_t o; uint8_t v[7]; };
+  std::vector<std::vector<Fix>> fix;     // despike changes per frame
   int urgent = 0;
   uint32_t key = 0;
   std::vector<int32_t> rows;
@@ -2443,7 +2456,7 @@ static bool load_cache(Map& m) {
   std::fclose(f);
   if (!rd || std::memcmp(raw.data(), "TBC1", 4) != 0) return false;
   uint32_t ver, key, len, crc; std::memcpy(&ver, &raw[4], 4); std::memcpy(&key, &raw[8], 4); std::memcpy(&len, &raw[12], 4); std::memcpy(&crc, &raw[16], 4);
-  if (ver != TMAP_VERSION || key != m.key || len % 4 != 0 || len > (1u << 30)) return false;
+  if (ver != CACHE_VER || key != m.key || len % 4 != 0 || len > (1u << 30)) return false;
   mem_add((long long)raw.size() + len);
   std::vector<uint8_t> b(len);
   size_t i = 20, o = 0;
@@ -2480,7 +2493,7 @@ static void save_cache(const Map& m) {
   std::vector<uint8_t> o;
   o.reserve(m.blob.size() / 4);
   o.insert(o.end(), {'T', 'B', 'C', '1'});
-  put32(o, TMAP_VERSION); put32(o, m.key); put32(o, (uint32_t)m.blob.size()); put32(o, crc_more(0, m.blob.data(), m.blob.size()));
+  put32(o, CACHE_VER); put32(o, m.key); put32(o, (uint32_t)m.blob.size()); put32(o, crc_more(0, m.blob.data(), m.blob.size()));
   const size_t np = m.blob.size() / 4; const uint8_t* p = m.blob.data();
   size_t i = 0;
   while (i < np) {
@@ -3011,97 +3024,101 @@ static bool sprite_flow(const uint8_t* a, const uint8_t* b, int fw, int fh, std:
 // sprite px still from frame f - 1 to frame f: equal out to the nearest colour edge on x and on y (at least 3 px), or
 // equal over its 3x3 with the sprite flow under 0.25 px over that 3x3 (a flat area that shifted has moving edges, which
 // the flow carries inside). There the map and facet values are taken from the frame before. Then, from frame 0 backward
-// round the loop, px still all the way into frame 0 (same still test per frame pair) take frame 0's values
-static void hold_still(Map& m) {
-  const int fw = m.fw, fh = m.fh, k = m.k, mw = fw * k;
+// round the loop, px still all the way into frame 0 (same still test per frame pair) take frame 0's values.
+// The masks only read the input frames, so they are worked out per frame pair on the workers (still_mask), the copies
+// run in frame order afterwards (hold_apply)
+static bool usable(const Map& m, int f, int g) {
+  const int32_t* ca = &m.crop[(size_t)f * 4]; const int32_t* cb = &m.crop[(size_t)g * 4];
+  return ca[2] != 0 && cb[2] != 0 && m.px[f].size() == (size_t)ca[2] * ca[3] * 4 && m.px[g].size() == (size_t)cb[2] * cb[3] * 4 &&
+         m.fpx[f].size() == m.px[f].size() && m.fpx[g].size() == m.px[g].size();
+}
+static void still_mask(const Map& m, int f, int g, std::vector<uint8_t>& hold) {
+  const int fw = m.fw, fh = m.fh;
   const size_t n = (size_t)fw * fh;
   const int BIG = 1 << 20;
   const float FLOW_STILL = 0.25f;
+  hold.assign(n, 0);
+  if (!usable(m, f, g)) return;
   std::vector<int> hx(n), vy(n), dd(n);
   std::vector<uint8_t> cand(n);
   std::vector<float> fx, fy;
-  auto usable = [&](int f, int g) {
-    const int32_t* ca = &m.crop[(size_t)f * 4]; const int32_t* cb = &m.crop[(size_t)g * 4];
-    return ca[2] != 0 && cb[2] != 0 && m.px[f].size() == (size_t)ca[2] * ca[3] * 4 && m.px[g].size() == (size_t)cb[2] * cb[3] * 4 &&
-           m.fpx[f].size() == m.px[f].size() && m.fpx[g].size() == m.px[g].size();
-  };
-  auto still = [&](int f, int g, std::vector<uint8_t>& hold) {
-    hold.assign(n, 0);
-    if (!usable(f, g)) return;
-    const uint8_t* a = &m.frames[(size_t)f * m.fsz()]; const uint8_t* b = &m.frames[(size_t)g * m.fsz()];
-    bool any = false;
-    for (size_t i = 0; i < n; i++) {
-      hx[i] = BIG; vy[i] = BIG;
-      dd[i] = std::memcmp(a + i * 4, b + i * 4, 4) != 0 ? 0 : BIG;
-      any = any || dd[i] == 0;
+  const uint8_t* a = &m.frames[(size_t)f * m.fsz()]; const uint8_t* b = &m.frames[(size_t)g * m.fsz()];
+  bool any = false;
+  for (size_t i = 0; i < n; i++) {
+    hx[i] = BIG; vy[i] = BIG;
+    dd[i] = std::memcmp(a + i * 4, b + i * 4, 4) != 0 ? 0 : BIG;
+    any = any || dd[i] == 0;
+  }
+  for (int y = 0; y < fh; y++)
+    for (int x = 0; x < fw; x++) {
+      const size_t i = (size_t)y * fw + x;
+      if (x + 1 < fw && std::memcmp(a + i * 4, a + (i + 1) * 4, 4) != 0) { hx[i] = 0; hx[i + 1] = 0; }
+      if (y + 1 < fh && std::memcmp(a + i * 4, a + (i + fw) * 4, 4) != 0) { vy[i] = 0; vy[i + fw] = 0; }
     }
+  cheb_dist(hx, fw, fh); cheb_dist(vy, fw, fh);
+  if (any) cheb_dist(dd, fw, fh);
+  bool need = false;
+  for (size_t i = 0; i < n; i++) {
+    cand[i] = 0;
+    if (a[i * 4 + 3] == 0 || b[i * 4 + 3] == 0) continue;
+    if (dd[i] > std::max(3, std::max(hx[i], vy[i]))) hold[i] = 1;
+    else if (dd[i] >= 2) { cand[i] = 1; need = true; }
+  }
+  if (need && sprite_flow(a, b, fw, fh, fx, fy))
     for (int y = 0; y < fh; y++)
       for (int x = 0; x < fw; x++) {
         const size_t i = (size_t)y * fw + x;
-        if (x + 1 < fw && std::memcmp(a + i * 4, a + (i + 1) * 4, 4) != 0) { hx[i] = 0; hx[i + 1] = 0; }
-        if (y + 1 < fh && std::memcmp(a + i * 4, a + (i + fw) * 4, 4) != 0) { vy[i] = 0; vy[i + fw] = 0; }
-      }
-    cheb_dist(hx, fw, fh); cheb_dist(vy, fw, fh);
-    if (any) cheb_dist(dd, fw, fh);
-    bool need = false;
-    for (size_t i = 0; i < n; i++) {
-      cand[i] = 0;
-      if (a[i * 4 + 3] == 0 || b[i * 4 + 3] == 0) continue;
-      if (dd[i] > std::max(3, std::max(hx[i], vy[i]))) hold[i] = 1;
-      else if (dd[i] >= 2) { cand[i] = 1; need = true; }
-    }
-    if (need && sprite_flow(a, b, fw, fh, fx, fy))
-      for (int y = 0; y < fh; y++)
-        for (int x = 0; x < fw; x++) {
-          const size_t i = (size_t)y * fw + x;
-          if (!cand[i]) continue;
-          bool s = true;
-          for (int sy = std::max(y - 1, 0); sy <= std::min(y + 1, fh - 1) && s; sy++)
-            for (int sx = std::max(x - 1, 0); sx <= std::min(x + 1, fw - 1); sx++) {
-              const size_t q = (size_t)sy * fw + sx;
-              if (std::fabs(fx[q]) >= FLOW_STILL || std::fabs(fy[q]) >= FLOW_STILL) { s = false; break; }
-            }
-          hold[i] = s;
-        }
-  };
-  auto copy = [&](int f, int g, const std::vector<uint8_t>& hold) {
-    if (!usable(f, g)) return;
-    const int32_t* ca = &m.crop[(size_t)f * 4]; const int32_t* cb = &m.crop[(size_t)g * 4];
-    for (int sy = 0; sy < fh; sy++)
-      for (int sx = 0; sx < fw; sx++) {
-        if (!hold[(size_t)sy * fw + sx]) continue;
-        for (int Y = sy * k; Y < sy * k + k; Y++) {
-          const int ra = Y - ca[1], rb = Y - cb[1];
-          if (ra < 0 || ra >= ca[3] || rb < 0 || rb >= cb[3]) continue;
-          for (int X = sx * k; X < sx * k + k && X < mw; X++) {
-            const int xa = X - ca[0], xb = X - cb[0];
-            if (xa < 0 || xa >= ca[2] || xb < 0 || xb >= cb[2]) continue;
-            const size_t qa = ((size_t)ra * ca[2] + xa) * 4, qb = ((size_t)rb * cb[2] + xb) * 4;
-            if (m.px[f][qa + 3] == 0 || m.px[g][qb + 3] == 0) continue;
-            std::memcpy(&m.px[f][qa], &m.px[g][qb], 4);
-            std::memcpy(&m.fpx[f][qa], &m.fpx[g][qb], 4);
+        if (!cand[i]) continue;
+        bool s = true;
+        for (int sy = std::max(y - 1, 0); sy <= std::min(y + 1, fh - 1) && s; sy++)
+          for (int sx = std::max(x - 1, 0); sx <= std::min(x + 1, fw - 1); sx++) {
+            const size_t q = (size_t)sy * fw + sx;
+            if (std::fabs(fx[q]) >= FLOW_STILL || std::fabs(fy[q]) >= FLOW_STILL) { s = false; break; }
           }
+        hold[i] = s;
+      }
+}
+static void hold_copy(Map& m, int f, int g, const std::vector<uint8_t>& hold) {
+  if (!usable(m, f, g)) return;
+  const int fw = m.fw, fh = m.fh, k = m.k, mw = fw * k;
+  const int32_t* ca = &m.crop[(size_t)f * 4]; const int32_t* cb = &m.crop[(size_t)g * 4];
+  for (int sy = 0; sy < fh; sy++)
+    for (int sx = 0; sx < fw; sx++) {
+      if (!hold[(size_t)sy * fw + sx]) continue;
+      for (int Y = sy * k; Y < sy * k + k; Y++) {
+        const int ra = Y - ca[1], rb = Y - cb[1];
+        if (ra < 0 || ra >= ca[3] || rb < 0 || rb >= cb[3]) continue;
+        for (int X = sx * k; X < sx * k + k && X < mw; X++) {
+          const int xa = X - ca[0], xb = X - cb[0];
+          if (xa < 0 || xa >= ca[2] || xb < 0 || xb >= cb[2]) continue;
+          const size_t qa = ((size_t)ra * ca[2] + xa) * 4, qb = ((size_t)rb * cb[2] + xb) * 4;
+          if (m.px[f][qa + 3] == 0 || m.px[g][qb + 3] == 0) continue;
+          std::memcpy(&m.px[f][qa], &m.px[g][qb], 4);
+          std::memcpy(&m.fpx[f][qa], &m.fpx[g][qb], 4);
         }
       }
-  };
-  if (m.nf < 2) return;
-  std::vector<std::vector<uint8_t>> sm(m.nf);  // sm[f]: still from f - 1 to f
-  for (int f = 1; f < m.nf; f++) { still(f, f - 1, sm[f]); copy(f, f - 1, sm[f]); }
-  std::vector<uint8_t> link;
-  still(m.nf - 1, 0, link);
+    }
+}
+// masks: sm[f] = still_mask(f, f - 1) for f >= 1, link = still_mask(nf - 1, 0)
+static void hold_apply(Map& m) {
+  if (m.nf < 2 || m.sm.size() != (size_t)m.nf) return;
+  const size_t n = (size_t)m.fw * m.fh;
+  for (int f = 1; f < m.nf; f++) hold_copy(m, f, f - 1, m.sm[f]);
+  std::vector<uint8_t>& link = m.link;
   for (int f = m.nf - 1; f >= 1; f--) {
     if (f < m.nf - 1)
-      for (size_t i = 0; i < n; i++) link[i] = link[i] && sm[f + 1][i];
+      for (size_t i = 0; i < n; i++) link[i] = link[i] && m.sm[f + 1][i];
     bool any = false;
     for (size_t i = 0; i < n && !any; i++) any = link[i] != 0;
     if (!any) break;
-    copy(f, (f + 1) % m.nf, link);
+    hold_copy(m, f, (f + 1) % m.nf, link);
   }
 }
 
 // v6: one-frame flips of facet values. Each frame is matched to the frames before and after (cyclic, sprite optical
 // flow); where both neighbours carry the same facet over a patch thicker than a line and this frame shows another,
-// the neighbours' facet values are used. Frame 0 is never changed
+// the neighbours' facet values are used. Frame 0 is never changed. Every frame reads its neighbours as they were before
+// this pass, so the frames are worked out apart (despike_frame) and the changes put in afterwards (despike_apply)
 static bool sprite_flow(const uint8_t* a, const uint8_t* b, int fw, int fh, std::vector<float>& fx, std::vector<float>& fy) {
   using namespace tmap::trk;
   std::vector<uint8_t> ga, gb;
@@ -3119,62 +3136,119 @@ static bool sprite_flow(const uint8_t* a, const uint8_t* b, int fw, int fh, std:
   for (size_t i = 0; i < fx.size(); i++) { fx[i] *= mlt; fy[i] *= mlt; }
   return true;
 }
-static void despike(Map& m) {
-  if (m.nf < 3) return;
+static void despike_frame(const Map& m, int f, std::vector<Map::Fix>& fix) {
+  fix.clear();
   const int fw = m.fw, fh = m.fh, k = m.k;
-  std::vector<uint8_t> pm, pf;  // frame f-1 as it was before this pass
+  const int g0 = f - 1, g1 = (f + 1) % m.nf;
+  const int32_t* c = &m.crop[(size_t)f * 4];
+  const size_t csz = (size_t)c[2] * c[3] * 4;
+  const std::vector<uint8_t>& m0 = m.px[g0]; const std::vector<uint8_t>& f0 = m.fpx[g0];
+  const std::vector<uint8_t>& om = m.px[f]; const std::vector<uint8_t>& of = m.fpx[f];
+  const int32_t* c0 = &m.crop[(size_t)g0 * 4]; const int32_t* c1 = &m.crop[(size_t)g1 * 4];
   std::vector<float> ax, ay, bx, by;
-  std::vector<uint8_t> cand, keep;
-  std::vector<uint8_t> nb(4 * 2);
-  for (int f = 1; f < m.nf; f++) {
-    const int g0 = f - 1, g1 = (f + 1) % m.nf;
-    const int32_t* c = &m.crop[(size_t)f * 4];
-    const size_t csz = (size_t)c[2] * c[3] * 4;
-    std::vector<uint8_t> om = m.px[f], of = m.fpx[f];
-    const std::vector<uint8_t>& m0 = f == 1 ? m.px[0] : pm; const std::vector<uint8_t>& f0 = f == 1 ? m.fpx[0] : pf;
-    const int32_t* c0 = &m.crop[(size_t)g0 * 4]; const int32_t* c1 = &m.crop[(size_t)g1 * 4];
-    const bool ok = c[2] > 0 && c0[2] > 0 && c1[2] > 0 && m.px[f].size() == csz && m.fpx[f].size() == csz &&
-                    m0.size() == (size_t)c0[2] * c0[3] * 4 && f0.size() == m0.size() &&
-                    m.px[g1].size() == (size_t)c1[2] * c1[3] * 4 && m.fpx[g1].size() == m.px[g1].size() &&
-                    sprite_flow(&m.frames[(size_t)f * m.fsz()], &m.frames[(size_t)g0 * m.fsz()], fw, fh, ax, ay) &&
-                    sprite_flow(&m.frames[(size_t)f * m.fsz()], &m.frames[(size_t)g1 * m.fsz()], fw, fh, bx, by);
-    if (ok) {
-      const int cw = c[2], ch = c[3];
-      cand.assign((size_t)cw * ch, 0);
-      std::vector<int32_t> src((size_t)cw * ch, -1);
-      for (int r = 0; r < ch; r++)
-        for (int q = 0; q < cw; q++) {
-          const size_t o = ((size_t)r * cw + q) * 4;
-          if (m.px[f][o + 3] == 0) continue;
-          const int X = q + c[0], Y = r + c[1];
-          const int sx = std::min(std::max(X / k, 0), fw - 1), sy = std::min(std::max(Y / k, 0), fh - 1);
-          const size_t si = (size_t)sy * fw + sx;
-          const int Xa = X + (int)std::lround(ax[si] * k), Ya = Y + (int)std::lround(ay[si] * k);
-          const int Xb = X + (int)std::lround(bx[si] * k), Yb = Y + (int)std::lround(by[si] * k);
-          const int qa = Xa - c0[0], ra = Ya - c0[1], qb = Xb - c1[0], rb = Yb - c1[1];
-          if (qa < 0 || qa >= c0[2] || ra < 0 || ra >= c0[3] || qb < 0 || qb >= c1[2] || rb < 0 || rb >= c1[3]) continue;
-          const size_t oa = ((size_t)ra * c0[2] + qa) * 4, ob = ((size_t)rb * c1[2] + qb) * 4;
-          if (m0[oa + 3] == 0 || m.px[g1][ob + 3] == 0) continue;
-          const uint8_t* fa = &f0[oa]; const uint8_t* fb = &m.fpx[g1][ob];
-          if (std::memcmp(fa, fb, 4) != 0 || (fa[0] | fa[1] | fa[2] | fa[3]) == 0 || std::memcmp(fa, &of[o], 4) == 0) continue;
-          cand[(size_t)r * cw + q] = 1; src[(size_t)r * cw + q] = (int32_t)oa;
-        }
-      keep.assign(cand.size(), 0);  // opening by a 3x3 square: drop lines one or two px thick
-      for (int r = 1; r + 1 < ch; r++)
-        for (int q = 1; q + 1 < cw; q++) {
-          bool all = true;
-          for (int dy = -1; dy <= 1 && all; dy++) for (int dx = -1; dx <= 1; dx++) if (!cand[(size_t)(r + dy) * cw + q + dx]) { all = false; break; }
-          if (all) for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) keep[(size_t)(r + dy) * cw + q + dx] = 1;
-        }
-      for (size_t i = 0; i < keep.size(); i++) {
-        if (!keep[i]) continue;
-        const size_t o = i * 4, oa = (size_t)src[i];
-        m.px[f][o + 1] = m0[oa + 1]; m.px[f][o + 2] = m0[oa + 2]; m.px[f][o + 3] = m0[oa + 3];
-        std::memcpy(&m.fpx[f][o], &f0[oa], 4);
+  const bool ok = c[2] > 0 && c0[2] > 0 && c1[2] > 0 && om.size() == csz && of.size() == csz &&
+                  m0.size() == (size_t)c0[2] * c0[3] * 4 && f0.size() == m0.size() &&
+                  m.px[g1].size() == (size_t)c1[2] * c1[3] * 4 && m.fpx[g1].size() == m.px[g1].size() &&
+                  sprite_flow(&m.frames[(size_t)f * m.fsz()], &m.frames[(size_t)g0 * m.fsz()], fw, fh, ax, ay) &&
+                  sprite_flow(&m.frames[(size_t)f * m.fsz()], &m.frames[(size_t)g1 * m.fsz()], fw, fh, bx, by);
+  if (!ok) return;
+  const int cw = c[2], ch = c[3];
+  std::vector<uint8_t> cand((size_t)cw * ch, 0);
+  std::vector<int32_t> src((size_t)cw * ch, -1);
+  for (int r = 0; r < ch; r++)
+    for (int q = 0; q < cw; q++) {
+      const size_t o = ((size_t)r * cw + q) * 4;
+      if (om[o + 3] == 0) continue;
+      const int X = q + c[0], Y = r + c[1];
+      const int sx = std::min(std::max(X / k, 0), fw - 1), sy = std::min(std::max(Y / k, 0), fh - 1);
+      const size_t si = (size_t)sy * fw + sx;
+      const int Xa = X + (int)std::lround(ax[si] * k), Ya = Y + (int)std::lround(ay[si] * k);
+      const int Xb = X + (int)std::lround(bx[si] * k), Yb = Y + (int)std::lround(by[si] * k);
+      const int qa = Xa - c0[0], ra = Ya - c0[1], qb = Xb - c1[0], rb = Yb - c1[1];
+      if (qa < 0 || qa >= c0[2] || ra < 0 || ra >= c0[3] || qb < 0 || qb >= c1[2] || rb < 0 || rb >= c1[3]) continue;
+      const size_t oa = ((size_t)ra * c0[2] + qa) * 4, ob = ((size_t)rb * c1[2] + qb) * 4;
+      if (m0[oa + 3] == 0 || m.px[g1][ob + 3] == 0) continue;
+      const uint8_t* fa = &f0[oa]; const uint8_t* fb = &m.fpx[g1][ob];
+      if (std::memcmp(fa, fb, 4) != 0 || (fa[0] | fa[1] | fa[2] | fa[3]) == 0 || std::memcmp(fa, &of[o], 4) == 0) continue;
+      cand[(size_t)r * cw + q] = 1; src[(size_t)r * cw + q] = (int32_t)oa;
+    }
+  std::vector<uint8_t> keep(cand.size(), 0);  // opening by a 3x3 square: drop lines one or two px thick
+  for (int r = 1; r + 1 < ch; r++)
+    for (int q = 1; q + 1 < cw; q++) {
+      bool all = true;
+      for (int dy = -1; dy <= 1 && all; dy++) for (int dx = -1; dx <= 1; dx++) if (!cand[(size_t)(r + dy) * cw + q + dx]) { all = false; break; }
+      if (all) for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) keep[(size_t)(r + dy) * cw + q + dx] = 1;
+    }
+  for (size_t i = 0; i < keep.size(); i++) {
+    if (!keep[i]) continue;
+    const size_t oa = (size_t)src[i];
+    Map::Fix x;
+    x.o = (uint32_t)(i * 4);
+    x.v[0] = m0[oa + 1]; x.v[1] = m0[oa + 2]; x.v[2] = m0[oa + 3];
+    std::memcpy(&x.v[3], &f0[oa], 4);
+    fix.push_back(x);
+  }
+}
+static void despike_apply(Map& m) {
+  for (int f = 1; f < m.nf && (size_t)f < m.fix.size(); f++) {
+    for (const Map::Fix& x : m.fix[f]) {
+      std::memcpy(&m.px[f][x.o + 1], x.v, 3);
+      std::memcpy(&m.fpx[f][x.o], &x.v[3], 4);
+    }
+    std::vector<Map::Fix>().swap(m.fix[f]);
+  }
+}
+
+// the Ruby med_of over frame 0's map (map alpha > 0 and sprite alpha > 127 in the body rows): sum of the two middle levels
+static void med0(Map& m) {
+  const int32_t* cr = &m.crop[0];
+  int hist[256] = {0}, n = 0;
+  if (cr[2] > 0 && m.px[0].size() == (size_t)cr[2] * cr[3] * 4) {
+    const uint8_t* f0 = &m.frames[0];
+    for (int y = m.rows[0]; y <= m.rows[1]; y++) {
+      const int r = y - cr[1];
+      if (r < 0 || r >= cr[3]) continue;
+      for (int q = 0; q < cr[2]; q++) {
+        const int x = q + cr[0];
+        if (x < 0 || x >= m.fw * m.k) continue;
+        const uint8_t* p = &m.px[0][((size_t)r * cr[2] + q) * 4];
+        if (p[3] == 0 || f0[((size_t)(y / m.k) * m.fw + x / m.k) * 4 + 3] <= 127) continue;
+        hist[p[0]]++; n++;
       }
     }
-    pm.swap(om); pf.swap(of);
   }
+  m.med_n = n; m.med_sum = 0;
+  if (n == 0) return;
+  const int lo = (n - 1) / 2, hi = n / 2;
+  int a = -1, c = 0;
+  for (int i = 0; i < 256; i++) {
+    c += hist[i];
+    if (a < 0 && c > lo) a = i;
+    if (c > hi) { m.med_sum = a + i; return; }
+  }
+}
+
+// frame 0 from the reference run (the frame-0 job of the old path gives the same map and ids): c0 with f == 0
+static int frame0_ref(Map& m) {
+  const int k = m.k, W = m.fw * k, H = m.fh * k;
+  const size_t N = (size_t)W * H;
+  std::vector<uint8_t> out(N * 4), face(N * 4, 0);
+  mem_add((long long)N * 8);
+  const bool lv = m.alev0.size() == N;
+  for (size_t I = 0; I < N; I++) {
+    const uint8_t* mb = &m.out0[I * 4];
+    const uint8_t l = lv ? m.alev0[I] : mb[0];
+    out[I * 4] = mb[0]; out[I * 4 + 1] = mb[1]; out[I * 4 + 2] = mb[2];
+    out[I * 4 + 3] = mb[3] == 0 ? 0 : std::max<uint8_t>(l, 2);
+    const int32_t idf = m.ids0[I];
+    if (idf >= 0) {
+      face[I * 4] = fhash8(idf, 0); face[I * 4 + 1] = fhash8(idf, 7919); face[I * 4 + 2] = fhash8(idf, 104729); face[I * 4 + 3] = fhash8(idf, 15485863);
+    }
+  }
+  aux_frame(m, 0);
+  const int r = finish(m, 0, out, &face);
+  mem_add(-(long long)N * 8);
+  return r;
 }
 
 // shelf pack (as the Ruby pack) and the blob
@@ -3283,20 +3357,38 @@ struct Pool {
     for (auto& e : table) if (e.first == id) return e.second;
     return nullptr;
   }
-  // kind 1 cache check, 2 frame f
+  // kind 1 cache check, 2 frame map f, 3 still mask f (f == nf: last frame to frame 0), 4 despike f
+  static bool take(Map& x, int& kind, int& f) {
+    const int st = x.state.load();
+    if (st == 1) { x.state = 2; kind = 1; return true; }
+    if (st != 3 || x.given >= x.ntask) return false;
+    const int t = x.given++;
+    kind = 2 + x.phase;
+    f = x.phase == 0 ? x.order[t] : t + 1;
+    return true;
+  }
+  static bool fresh(const Map& x) { const int st = x.state.load(); return st == 1 || (st == 3 && x.phase == 0 && x.given == 0); }
   bool pick(int wi, std::shared_ptr<Map>& b, int& kind, int& f) {
     if (wi >= limit) return false;
     for (auto it = q.begin(); it != q.end();) {
       if ((*it)->cancel.load() || (*it)->state.load() >= 4) it = q.erase(it); else ++it;
     }
-    for (int pass = 0; pass < 2; pass++)  // urgent maps (cut-in) first, then in queue order
+    // urgent maps (cut-in) first, then the first map of each sprite not showing yet, then in queue order
+    for (int pass = 0; pass < 3; pass++)
       for (auto& x : q) {
         if ((x->urgent != 0) != (pass == 0)) continue;
-        const int st = x->state.load();
-        if (st == 1) { x->state = 2; b = x; kind = 1; return true; }
-        if (st == 3 && x->next < x->nf) { b = x; kind = 2; f = x->next++; return true; }
+        if (pass == 1 && !fresh(*x)) continue;
+        if (take(*x, kind, f)) { b = x; return true; }
       }
     return false;
+  }
+  void open(Map& m, int phase, int n) {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      m.phase = phase; m.given = 0; m.ntask = n; m.fin = 0;
+      m.state = 3;
+    }
+    cv.notify_all();
   }
   void check(Map& m) {
     uint32_t c = crc_more(0, m.ip.data(), m.ip.size() * 4);
@@ -3306,11 +3398,28 @@ struct Pool {
     c = crc_more(c, m.frames.data(), m.frames.size());
     m.key = c;
     if (load_cache(m)) { drop_inputs(m); m.hit = 1; m.done = m.nf; m.state = 4; return; }
+    bool f0 = false;
     if (m.v6) {
       const int r = ref_frame(m);
       if (r) { m.state = r; return; }
+      if (m.cancel.load()) return;
+      const size_t N = (size_t)m.fw * m.k * m.fh * m.k;
+      if (m.out0.size() == N * 4 && m.ids0.size() == N) {
+        const int e = frame0_ref(m);
+        if (e) { m.state = e; return; }
+        med0(m);
+        m.ready[0].store(1);
+        m.done.fetch_add(1);
+        f0 = true;
+      }
     }
-    m.state = 3;
+    m.order.clear();
+    for (int i = 0; i < m.nf; i++) {
+      const int f = (m.start + i) % m.nf;
+      if (!(f0 && f == 0)) m.order.push_back(f);
+    }
+    if (m.order.empty()) { m.state = 3; advance(m); return; }
+    open(m, 0, (int)m.order.size());
   }
   void frame(Map& m, int f) {
     if (m.v6) mend_frame(m, f);
@@ -3331,16 +3440,42 @@ struct Pool {
     j.reset();
     mem_add(-jm);
     if (r) { m.state = r; return; }
-    if (m.done.fetch_add(1) + 1 == m.nf && m.state.load() == 3) {
-      if (m.v6) {
-        hold_still(m);
-        despike(m);
-      }
-      pack(m);
-      drop_inputs(m);
-      m.state = 4;
-      if (!m.cancel.load()) save_cache(m);
+    if (f == 0) med0(m);
+    m.ready[f].store(1);
+    m.done.fetch_add(1);
+  }
+  // the worker that finished a phase's last task: the serial steps and the next phase
+  void advance(Map& m) {
+    if (m.cancel.load() || m.state.load() != 3) return;
+    if (m.phase == 0 && m.v6 && m.nf >= 2) {
+      m.sm.assign(m.nf, {}); m.link.clear();
+      open(m, 1, m.nf);
+      return;
     }
+    { std::lock_guard<std::mutex> lk(m.dm); m.drafts_gone = true; }
+    if (m.phase <= 1 && m.v6) {
+      hold_apply(m);
+      std::vector<std::vector<uint8_t>>().swap(m.sm); std::vector<uint8_t>().swap(m.link);
+      if (m.nf >= 3) {
+        m.fix.assign(m.nf, {});
+        open(m, 2, m.nf - 1);
+        return;
+      }
+    }
+    if (m.phase == 2) despike_apply(m);
+    std::vector<std::vector<Map::Fix>>().swap(m.fix);
+    pack(m);
+    drop_inputs(m);
+    m.state = 4;
+    if (!m.cancel.load()) save_cache(m);
+  }
+  void task(Map& m, int kind, int f) {
+    if (kind == 2) frame(m, f);
+    else if (kind == 3) still_mask(m, f == m.nf ? m.nf - 1 : f, f == m.nf ? 0 : f - 1, f == m.nf ? m.link : m.sm[f]);
+    else despike_frame(m, f, m.fix[f]);
+    const int nt = m.ntask;
+    if (m.cancel.load() || m.state.load() != 3) return;
+    if (m.fin.fetch_add(1) + 1 == nt) advance(m);
   }
   static void lower_priority() {
 #if defined(_WIN32)
@@ -3358,16 +3493,21 @@ struct Pool {
         while (!pick(wi, b, kind, f)) cv.wait(lk);
       }
       try {
-        if (kind == 1) { check(*b); std::lock_guard<std::mutex> lk(mu); cv.notify_all(); }
-        else frame(*b, f);
+        if (kind == 1) check(*b);
+        else task(*b, kind, f);
       } catch (...) { b->state = 19; }
     }
   }
+  // threads 0: cores - 2 (phones at most 4)
   bool ensure(int want) {
     if (want < 1) {
       unsigned hc = std::thread::hardware_concurrency();
-      want = hc > 1 ? (int)hc - 1 : 1;
-      if (want > 3) want = 3;
+      want = hc > 2 ? (int)hc - 2 : 1;
+#if defined(__ANDROID__)
+      if (want > 4) want = 4;
+#else
+      if (want > 16) want = 16;
+#endif
     }
     if (want > limit) limit = want;
     try {
@@ -3403,6 +3543,8 @@ TMAP_EXPORT int tmap_map_new(const int32_t* ip, const uint8_t* tmv, const char* 
     m->frames.assign((size_t)nf * m->fsz(), 0);
     mem_add((long long)(m->frames.size() + m->tmv.size() + m->eyes.size()));
     m->have.assign(nf, 0);
+    m->ready.reset(new std::atomic<uint8_t>[nf]);
+    for (int i = 0; i < nf; i++) m->ready[i].store(0);
     m->rows.assign((size_t)nf * 2, 0); m->crop.assign((size_t)nf * 4, 0); m->px.resize(nf);
     m->v6 = (ip[11] & 1) != 0;
     if (m->v6) {
@@ -3439,6 +3581,68 @@ TMAP_EXPORT int tmap_map_go(int h) {
   m->state = 1;
   P.q.push_back(m);
   P.cv.notify_all();
+  return 0;
+}
+// v10: frame to build first (the one the sprite shows), then the others in playback order; before tmap_map_go
+TMAP_EXPORT int tmap_map_start(int h, int f) {
+  using namespace tmap::mp;
+  Pool& P = pool();
+  std::lock_guard<std::mutex> lk(P.mu);
+  std::shared_ptr<Map> m = P.find(h);
+  if (!m) return 11;
+  if (m->state.load() != 0 || f < 0 || f >= m->nf) return 13;
+  m->start = f;
+  return 0;
+}
+// v10: out = nf bytes, 1 = that frame's own map can be read with tmap_map_cell (until the passes over all frames start)
+TMAP_EXPORT int tmap_map_ready(int h, uint8_t* out) {
+  using namespace tmap::mp;
+  if (!out) return 11;
+  Pool& P = pool();
+  std::shared_ptr<Map> m;
+  { std::lock_guard<std::mutex> lk(P.mu); m = P.find(h); }
+  if (!m) return 11;
+  for (int i = 0; i < m->nf; i++) out[i] = m->ready[i].load();
+  return 0;
+}
+// v10: one frame's map before the passes over all frames (frame 0's is already final).
+// io int32[14] {row0, row1, crop x0, y0, w, h (w 0 = empty frame), aux x0, y0, w, h, body top, bottom, frame-0 median sum, count}
+// (median = sum / 510.0, 0.5 when count is 0). 0 ok, 14 not built yet, 15 gone (the passes have started; wait for the blob)
+TMAP_EXPORT int tmap_map_cell(int h, int f, int32_t* io) {
+  using namespace tmap::mp;
+  if (!io) return 11;
+  Pool& P = pool();
+  std::shared_ptr<Map> m;
+  { std::lock_guard<std::mutex> lk(P.mu); m = P.find(h); }
+  if (!m) return 11;
+  if (f < 0 || f >= m->nf) return 13;
+  if (!m->ready[f].load()) return 14;
+  std::lock_guard<std::mutex> lk(m->dm);
+  if (m->drafts_gone) return 15;
+  const int32_t* c = &m->crop[(size_t)f * 4];
+  io[0] = m->rows[f * 2]; io[1] = m->rows[f * 2 + 1];
+  for (int i = 0; i < 4; i++) io[2 + i] = c[i];
+  for (int i = 0; i < 6; i++) io[6 + i] = m->v6 ? m->acrop[(size_t)f * 6 + i] : 0;
+  if (!m->v6 || io[8] == 0) { io[6] = io[7] = io[8] = io[9] = 0; }
+  const bool r0 = m->ready[0].load() != 0;
+  io[12] = r0 ? m->med_sum : 0; io[13] = r0 ? m->med_n : -1;
+  return 0;
+}
+// v10: kind 0 map, 1 facet, 2 aux pixels of the frame (sizes from tmap_map_cell)
+TMAP_EXPORT int tmap_map_cell_read(int h, int f, int kind, uint8_t* out) {
+  using namespace tmap::mp;
+  if (!out || kind < 0 || kind > 2) return 11;
+  Pool& P = pool();
+  std::shared_ptr<Map> m;
+  { std::lock_guard<std::mutex> lk(P.mu); m = P.find(h); }
+  if (!m) return 11;
+  if (f < 0 || f >= m->nf) return 13;
+  if (!m->ready[f].load()) return 14;
+  std::lock_guard<std::mutex> lk(m->dm);
+  if (m->drafts_gone) return 15;
+  if (kind > 0 && !m->v6) return 13;
+  const std::vector<uint8_t>& v = kind == 0 ? m->px[f] : (kind == 1 ? m->fpx[f] : m->apx[f]);
+  if (!v.empty()) std::memcpy(out, v.data(), v.size());
   return 0;
 }
 // 0 running, 1 done, >= 11 error (13 bad call, 19 out of memory, 31 eye bits short; job errors 11..14)
