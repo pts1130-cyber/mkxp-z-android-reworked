@@ -1,8 +1,8 @@
 diff --git a/binding/bitmap-binding.cpp b/binding/bitmap-binding.cpp
-index 520af6b..7af92a0 100644
+index 520af6bc..f72592be 100644
 --- a/binding/bitmap-binding.cpp
 +++ b/binding/bitmap-binding.cpp
-@@ -472,10 +472,72 @@ RB_METHOD_GUARD_END
+@@ -472,13 +472,95 @@ RB_METHOD_GUARD_END
  RB_METHOD(bitmapPreload) {
      RB_UNUSED_PARAM;
  
@@ -30,10 +30,10 @@ index 520af6b..7af92a0 100644
 +            Bitmap::preload(StringValueCStr(arg), scale);
 +        }
 +    }
-+
-+    return Qnil;
-+}
-+
+ 
+     return Qnil;
+ }
+ 
 +RB_METHOD(bitmapPreloadLimits) {
 +    RB_UNUSED_PARAM;
 +
@@ -43,7 +43,7 @@ index 520af6b..7af92a0 100644
 +
 +    return rb_ary_new3(2, INT2NUM(maxDone), ULL2NUM(maxBytes));
 +}
- 
++
 +RB_METHOD(bitmapPreloadDrop) {
 +    RB_UNUSED_PARAM;
 +
@@ -75,35 +75,70 @@ index 520af6b..7af92a0 100644
 +RB_METHOD(bitmapPreloadClear) {
 +    RB_UNUSED_PARAM;
 +    Bitmap::preloadClear();
-     return Qnil;
- }
- 
-@@ -947,6 +1009,9 @@ void bitmapBindingInit() {
++    return Qnil;
++}
++
++/* ARC: Bitmap.preload_upload(ms_per_frame = nil, max_bytes = nil) sets upload-ahead (nil keeps a value, 0 ms turns it off);
++ * returns [ms_per_frame, max_bytes, bytes uploaded ahead and not taken yet] */
++RB_METHOD(bitmapPreloadUpload) {
++    RB_UNUSED_PARAM;
++
++    double ms = -1.0;
++    long long bytes = -1;
++    if (argc > 0 && argv[0] != Qnil)
++        ms = NUM2DBL(argv[0]);
++    if (argc > 1 && argv[1] != Qnil)
++        bytes = NUM2LL(argv[1]);
++    if (ms >= 0.0 || bytes >= 0)
++        Bitmap::preloadUploadSettings(ms, bytes);
++
++    double curMs = 0.0;
++    unsigned long long maxBytes = 0, used = 0;
++    Bitmap::preloadUploadInfo(&curMs, &maxBytes, &used);
++    return rb_ary_new3(3, rb_float_new(curMs), ULL2NUM(maxBytes), ULL2NUM(used));
++}
++
+ RB_METHOD_GUARD(bitmapGetRawData) {
+     RB_UNUSED_PARAM;
+     
+@@ -947,6 +1029,10 @@ void bitmapBindingInit() {
      
      _rb_define_method(klass, "alpha_bounds", bitmapAlphaBounds);
      rb_define_singleton_method(klass, "preload", RUBY_METHOD_FUNC(bitmapPreload), -1);
 +    rb_define_singleton_method(klass, "preload_clear", RUBY_METHOD_FUNC(bitmapPreloadClear), -1);
 +    rb_define_singleton_method(klass, "preload_drop", RUBY_METHOD_FUNC(bitmapPreloadDrop), -1);
 +    rb_define_singleton_method(klass, "preload_limits", RUBY_METHOD_FUNC(bitmapPreloadLimits), -1);
++    rb_define_singleton_method(klass, "preload_upload", RUBY_METHOD_FUNC(bitmapPreloadUpload), -1);
      _rb_define_method(klass, "raw_data", bitmapGetRawData);
      _rb_define_method(klass, "raw_data=", bitmapSetRawData);
      _rb_define_method(klass, "to_file", bitmapSaveToFile);
 diff --git a/src/display/bitmap.cpp b/src/display/bitmap.cpp
-index 676294d..c46d0e4 100644
+index 676294d2..a4914fa8 100644
 --- a/src/display/bitmap.cpp
 +++ b/src/display/bitmap.cpp
-@@ -591,18 +591,30 @@ struct ArcImageHandler : FileSystem::OpenHandler
+@@ -61,6 +61,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <ctime>
+ #include <mutex>
+ #include <unordered_set>
+ #include <vector>
+@@ -591,18 +592,51 @@ struct ArcImageHandler : FileSystem::OpenHandler
  
  struct ArcImagePreload
  {
 -    static const size_t MAX_BYTES = 192u * 1024u * 1024u;
 +    enum Stage { QUEUED, WORKING, DONE };
 +
++    /* tex/rows: a finished picture uploaded ahead to a texture, rows uploaded so far (game thread only) */
 +    struct Item
 +    {
 +        Stage stage;
 +        SDL_Surface *surf;
-+        Item() : stage(QUEUED), surf(0) {}
++        TEXFBO tex;
++        int rows;
++        Item() : stage(QUEUED), surf(0), rows(0) {}
 +    };
 +
 +    /* same limits as the Android engine: the worker pauses while this many
@@ -117,17 +152,35 @@ index 676294d..c46d0e4 100644
 -    std::unordered_set<std::string> pending;
 -    std::unordered_map<std::string, SDL_Surface *> done;
 +    std::unordered_map<std::string, Item> items;
++    std::deque<std::string> doneOrder;
 +    size_t doneCount;
      size_t doneBytes;
++    size_t upBytes;
      std::thread worker;
      bool quit;
  
 -    ArcImagePreload() : doneBytes(0), quit(false) {}
-+    ArcImagePreload() : doneCount(0), doneBytes(0), quit(false) {}
++    /* upload ahead: at most this many bytes of uploaded-but-not-taken textures, this many ms per frame */
++    size_t upMaxBytes;
++    double upBudgetMs;
++    static const size_t UP_STRIP = 256u * 1024u;
++    static const size_t UP_BUSY_ALLOC = 4u * 1024u * 1024u;
++
++    /* upload-ahead statistics since the last preload_clear */
++    struct UpStats
++    {
++        int pictures, taken, partial;
++        double mb, ms, frameMax, idleMs;
++        UpStats() : pictures(0), taken(0), partial(0), mb(0), ms(0), frameMax(0), idleMs(0) {}
++    };
++    UpStats up;
++
++    ArcImagePreload() : doneCount(0), doneBytes(0), upBytes(0), quit(false),
++        upMaxBytes(64u * 1024u * 1024u), upBudgetMs(1.0) {}
  
      ~ArcImagePreload()
      {
-@@ -613,6 +625,15 @@ struct ArcImagePreload
+@@ -613,6 +647,15 @@ struct ArcImagePreload
          cond.notify_all();
          if (worker.joinable())
              worker.join();
@@ -143,7 +196,7 @@ index 676294d..c46d0e4 100644
      }
  
      void run()
-@@ -623,13 +644,20 @@ struct ArcImagePreload
+@@ -623,13 +666,20 @@ struct ArcImagePreload
  
              {
                  std::unique_lock<std::mutex> l(lock);
@@ -165,7 +218,7 @@ index 676294d..c46d0e4 100644
              }
  
              SDL_Surface *surf = 0;
-@@ -639,30 +667,40 @@ struct ArcImagePreload
+@@ -639,30 +689,41 @@ struct ArcImagePreload
                  ArcImageHandler handler;
                  shState->fileSystem().openRead(handler, name.c_str());
                  surf = handler.surface;
@@ -215,11 +268,12 @@ index 676294d..c46d0e4 100644
 +                    it->second.stage = DONE;
 +                    ++doneCount;
 +                    doneBytes += bytesOf(surf);
++                    doneOrder.push_back(name);
 +                }
              }
  
              cond.notify_all();
-@@ -674,10 +712,10 @@ struct ArcImagePreload
+@@ -674,10 +735,10 @@ struct ArcImagePreload
          {
              std::lock_guard<std::mutex> l(lock);
  
@@ -232,17 +286,20 @@ index 676294d..c46d0e4 100644
              queue.push_back(name);
  
              if (!worker.joinable())
-@@ -687,25 +725,103 @@ struct ArcImagePreload
+@@ -687,25 +748,253 @@ struct ArcImagePreload
          cond.notify_all();
      }
  
 -    /* Returns the decoded surface (caller owns it) or 0. Waits if the
 -     * worker is decoding exactly this file right now. */
+-    SDL_Surface *take(const std::string &name)
 +    /* Returns the decoded surface (caller owns it) or 0. Waits only while the
 +     * worker is decoding exactly this file; a file still in the queue is dropped
 +     * from it and the caller loads it itself. */
-     SDL_Surface *take(const std::string &name)
++    SDL_Surface *take(const std::string &name, TEXFBO *upTex, int *upRows)
      {
++        *upTex = TEXFBO();
++        *upRows = 0;
          std::unique_lock<std::mutex> l(lock);
  
 -        if (pending.count(name))
@@ -250,10 +307,13 @@ index 676294d..c46d0e4 100644
 +        for (;;)
 +        {
 +            auto it = items.find(name);
-+
+ 
+-        auto it = done.find(name);
 +            if (it == items.end())
 +                return 0;
-+
+ 
+-        if (it == done.end())
+-            return 0;
 +            if (it->second.stage == QUEUED)
 +            {
 +                items.erase(it);
@@ -267,18 +327,31 @@ index 676294d..c46d0e4 100644
 +                }
 +                return 0;
 +            }
-+
+ 
+-        SDL_Surface *surf = it->second;
+-        doneBytes -= (size_t) surf->pitch * surf->h;
+-        done.erase(it);
 +            if (it->second.stage == DONE)
 +            {
 +                SDL_Surface *surf = it->second.surf;
 +                doneBytes -= bytesOf(surf);
 +                --doneCount;
++                if (it->second.tex.tex.gl)
++                {
++                    *upTex = it->second.tex;
++                    *upRows = it->second.rows;
++                    upBytes -= (size_t) surf->w * (size_t) surf->h * 4;
++                    ++up.taken;
++                    if (it->second.rows < surf->h)
++                        ++up.partial;
++                }
 +                items.erase(it);
 +                l.unlock();
 +                cond.notify_all();
 +                return surf;
 +            }
-+
+ 
+-        return surf;
 +            cond.wait(l);
 +        }
 +    }
@@ -290,18 +363,15 @@ index 676294d..c46d0e4 100644
 +        {
 +            std::lock_guard<std::mutex> l(lock);
 +            auto it = items.find(name);
- 
--        auto it = done.find(name);
++
 +            if (it == items.end())
 +                return;
- 
--        if (it == done.end())
--            return 0;
++
 +            if (it->second.stage == DONE)
 +            {
 +                doneBytes -= bytesOf(it->second.surf);
 +                --doneCount;
-+                SDL_FreeSurface(it->second.surf);
++                freeItem(it->second);
 +            }
 +            else if (it->second.stage == QUEUED)
 +            {
@@ -314,16 +384,12 @@ index 676294d..c46d0e4 100644
 +                    }
 +                }
 +            }
- 
--        SDL_Surface *surf = it->second;
--        doneBytes -= (size_t) surf->pitch * surf->h;
--        done.erase(it);
++
 +            items.erase(it);
 +        }
 +        cond.notify_all();
 +    }
- 
--        return surf;
++
 +    void clear()
 +    {
 +        {
@@ -336,18 +402,157 @@ index 676294d..c46d0e4 100644
 +                    ++it;
 +                    continue;
 +                }
-+                if (it->second.surf)
-+                    SDL_FreeSurface(it->second.surf);
++                freeItem(it->second);
 +                it = items.erase(it);
 +            }
 +            doneCount = 0;
 +            doneBytes = 0;
++            upBytes = 0;
++            doneOrder.clear();
 +        }
 +        cond.notify_all();
++
++        if (up.pictures > 0)
++        {
++            FILE *lf = fopen("_log/engine_img.txt", "a");
++            if (lf)
++            {
++                time_t now = time(0);
++                char clk[16] = "";
++                struct tm *lt = localtime(&now);
++                if (lt)
++                    strftime(clk, sizeof(clk), "%H:%M:%S", lt);
++                fprintf(lf, "[%s 엔진 %.1f초] 미리 올림 %d장 %.1fMB 합 %.1fms(쉬는 시간 %.1fms) 한 프레임 최대 %.1fms | 받아 감 %d장(덜 올라간 채 %d장)\n",
++                        clk, SDL_GetTicks() / 1000.0, up.pictures, up.mb, up.ms, up.idleMs, up.frameMax,
++                        up.taken, up.partial);
++                fclose(lf);
++            }
++        }
++        up = UpStats();
++    }
++
++    static double msOf(Uint64 ticks)
++    {
++        return (double) ticks * 1000.0 / (double) SDL_GetPerformanceFrequency();
++    }
++
++    /* game thread, lock held: free a finished item's pixels and its uploaded-ahead texture */
++    void freeItem(Item &e)
++    {
++        if (e.tex.tex.gl)
++        {
++            if (e.surf)
++                upBytes -= (size_t) e.surf->w * (size_t) e.surf->h * 4;
++            shState->texPool().release(e.tex);
++            e.tex = TEXFBO();
++        }
++        if (e.surf)
++            SDL_FreeSurface(e.surf);
++        e.surf = 0;
++    }
++
++    /* game thread, lock held: upload one picture a strip at a time until done or out of budget */
++    bool uploadOne(Item &e, Uint64 t0, double budgetMs)
++    {
++        SDL_Surface *s = e.surf;
++        TEX::bind(e.tex.tex);
++        int strip = (int) (UP_STRIP / ((size_t) s->w * 4));
++        if (strip < 1)
++            strip = 1;
++
++        while (e.rows < s->h)
++        {
++            int n = std::min(strip, s->h - e.rows);
++            TEX::uploadSubImage(0, e.rows, s->w, n, (const Uint8 *) s->pixels + (size_t) e.rows * s->pitch, GL_RGBA);
++            e.rows += n;
++            if (msOf(SDL_GetPerformanceCounter() - t0) >= budgetMs)
++                break;
++        }
++        return e.rows >= s->h;
++    }
++
++    /* game thread: upload finished pictures to textures ahead of use, in the order they finished,
++     * a strip at a time, for at most budgetMs. Called with a small fixed budget from Graphics.update and
++     * with the frame's spare time right before the swap. A picture that does not fit under upMaxBytes
++     * yet is skipped, not waited for; a new big texture is only allocated in spare time */
++    void pump(double budgetMs, bool idle)
++    {
++        if (budgetMs < 0.0)
++            budgetMs = upBudgetMs;
++        if (budgetMs <= 0.0 || upBudgetMs <= 0.0)
++            return;
++
++        Uint64 t0 = SDL_GetPerformanceCounter();
++        bool did = false;
++        std::lock_guard<std::mutex> l(lock);
++
++        for (size_t i = 0; i < doneOrder.size();)
++        {
++            if (msOf(SDL_GetPerformanceCounter() - t0) >= budgetMs)
++                break;
++
++            auto it = items.find(doneOrder[i]);
++            if (it == items.end() || it->second.stage != DONE || !it->second.surf)
++            {
++                doneOrder.erase(doneOrder.begin() + i);
++                continue;
++            }
++
++            Item &e = it->second;
++            SDL_Surface *s = e.surf;
++
++            if (!e.tex.tex.gl)
++            {
++                size_t bytes = (size_t) s->w * (size_t) s->h * 4;
++                if (s->w > glState.caps.maxTexSize || s->h > glState.caps.maxTexSize ||
++                    s->pitch != s->w * 4 || bytes > upMaxBytes)
++                {
++                    doneOrder.erase(doneOrder.begin() + i);
++                    continue;
++                }
++                if (upBytes + bytes > upMaxBytes || (!idle && bytes > UP_BUSY_ALLOC))
++                {
++                    ++i;
++                    continue;
++                }
++                try
++                {
++                    e.tex = shState->texPool().request(s->w, s->h);
++                }
++                catch (const Exception &)
++                {
++                    e.tex = TEXFBO();
++                    doneOrder.erase(doneOrder.begin() + i);
++                    continue;
++                }
++                e.rows = 0;
++                upBytes += bytes;
++            }
++
++            did = true;
++            if (uploadOne(e, t0, budgetMs))
++            {
++                ++up.pictures;
++                up.mb += (double) s->w * s->h * 4 / 1048576.0;
++                doneOrder.erase(doneOrder.begin() + i);
++                continue;
++            }
++            break;
++        }
++
++        if (did)
++        {
++            double ms = msOf(SDL_GetPerformanceCounter() - t0);
++            up.ms += ms;
++            if (idle)
++                up.idleMs += ms;
++            if (ms > up.frameMax)
++                up.frameMax = ms;
++        }
      }
  };
  
-@@ -715,11 +831,37 @@ static ArcImagePreload &arcImagePreload()
+@@ -715,11 +1004,61 @@ static ArcImagePreload &arcImagePreload()
      return instance;
  }
  
@@ -375,6 +580,30 @@ index 676294d..c46d0e4 100644
 +    arcImagePreload().drop(filename);
 +}
 +
++void Bitmap::preloadPump(double budgetMs, bool idle)
++{
++    arcImagePreload().pump(budgetMs, idle);
++}
++
++void Bitmap::preloadUploadSettings(double budgetMs, long long maxBytes)
++{
++    ArcImagePreload &pre = arcImagePreload();
++    std::lock_guard<std::mutex> l(pre.lock);
++    if (budgetMs >= 0.0)
++        pre.upBudgetMs = budgetMs;
++    if (maxBytes >= 0)
++        pre.upMaxBytes = (size_t) maxBytes;
++}
++
++void Bitmap::preloadUploadInfo(double *budgetMs, unsigned long long *maxBytes, unsigned long long *usedBytes)
++{
++    ArcImagePreload &pre = arcImagePreload();
++    std::lock_guard<std::mutex> l(pre.lock);
++    *budgetMs = pre.upBudgetMs;
++    *maxBytes = (unsigned long long) pre.upMaxBytes;
++    *usedBytes = (unsigned long long) pre.upBytes;
++}
++
 +void Bitmap::preloadLimits(int *maxDone, unsigned long long *maxBytes)
 +{
 +    if (maxDone)
@@ -386,11 +615,119 @@ index 676294d..c46d0e4 100644
  Bitmap::Bitmap(const char *filename)
  {
      std::string hiresPrefix = "Hires/";
+@@ -740,9 +1079,11 @@ Bitmap::Bitmap(const char *filename)
+         }
+     }
+ 
+-    if (SDL_Surface *pre = arcImagePreload().take(filenameStd))
++    TEXFBO arcUpTex;
++    int arcUpRows = 0;
++    if (SDL_Surface *pre = arcImagePreload().take(filenameStd, &arcUpTex, &arcUpRows))
+     {
+-        initFromSurface(pre, hiresBitmap, false);
++        initFromSurface(pre, hiresBitmap, false, &arcUpTex, arcUpRows);
+         return;
+     }
+ 
+@@ -945,7 +1286,7 @@ Bitmap::Bitmap(void *pixeldata, int width, int height)
+         p->gl = tex;
+         
+         TEX::bind(p->gl.tex);
+-        TEX::uploadImage(p->gl.width, p->gl.height, surface->pixels, GL_RGBA);
++        TEX::uploadSubImage(0, 0, p->gl.width, p->gl.height, surface->pixels, GL_RGBA);
+         
+         SDL_FreeSurface(surface);
+     }
+@@ -1073,10 +1414,21 @@ Bitmap::~Bitmap()
+     loresDispCon.disconnect();
+ }
+ 
+-void Bitmap::initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool forceMega)
++void Bitmap::initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool forceMega, TEXFBO *upTex, int upRows)
+ {
+     p->ensureFormat(imgSurf, SDL_PIXELFORMAT_ABGR8888);
+-    
++
++    TEXFBO arcUpTex;
++    if (upTex && upTex->tex.gl)
++    {
++        arcUpTex = *upTex;
++        if (arcUpTex.width != imgSurf->w || arcUpTex.height != imgSurf->h || forceMega)
++        {
++            shState->texPool().release(arcUpTex);
++            arcUpTex = TEXFBO();
++        }
++    }
++
+     if (imgSurf->w > glState.caps.maxTexSize || imgSurf->h > glState.caps.maxTexSize || forceMega)
+     {
+         /* Mega surface */
+@@ -1090,28 +1442,40 @@ void Bitmap::initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool for
+     {
+         /* Regular surface */
+         TEXFBO tex;
+-        
+-        try
++        int fromRow = 0;
++
++        if (arcUpTex.tex.gl)
+         {
+-            tex = shState->texPool().request(imgSurf->w, imgSurf->h);
++            tex = arcUpTex;
++            fromRow = upRows;
+         }
+-        catch (const Exception &e)
++        else
+         {
+-            if (hiresBitmap)
+-                delete hiresBitmap;
+-            SDL_FreeSurface(imgSurf);
+-            throw e;
++            try
++            {
++                tex = shState->texPool().request(imgSurf->w, imgSurf->h);
++            }
++            catch (const Exception &e)
++            {
++                if (hiresBitmap)
++                    delete hiresBitmap;
++                SDL_FreeSurface(imgSurf);
++                throw e;
++            }
+         }
+-        
++
+         p = new BitmapPrivate(this);
+         p->selfHires = hiresBitmap;
+         p->gl = tex;
+         if (p->selfHires != nullptr) {
+             p->gl.selfHires = &p->selfHires->getGLTypes();
+         }
+-        
++
++        /* the pool hands out a texture already allocated at this size: fill it instead of reallocating */
+         TEX::bind(p->gl.tex);
+-        TEX::uploadImage(p->gl.width, p->gl.height, imgSurf->pixels, GL_RGBA);
++        if (fromRow < imgSurf->h)
++            TEX::uploadSubImage(0, fromRow, p->gl.width, imgSurf->h - fromRow,
++                                (const Uint8 *) imgSurf->pixels + (size_t) fromRow * imgSurf->pitch, GL_RGBA);
+         
+         SDL_FreeSurface(imgSurf);
+     }
 diff --git a/src/display/bitmap.h b/src/display/bitmap.h
-index 36586a9..670e04a 100644
+index 36586a90..ee33f6e0 100644
 --- a/src/display/bitmap.h
 +++ b/src/display/bitmap.h
-@@ -100,7 +100,10 @@ public:
+@@ -50,7 +50,7 @@ public:
+ 	Bitmap(const Bitmap &other, int frame = -2);
+ 	~Bitmap();
+ 
+-	void initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool forceMega = false);
++	void initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool forceMega = false, TEXFBO *upTex = 0, int upRows = 0);
+ 
+ 	int width()  const;
+ 	int height() const;
+@@ -100,7 +100,13 @@ public:
  
  	Color getPixel(int x, int y) const;
  	IntRect alphaBounds(int threshold, const IntRect &region) const;
@@ -398,7 +735,52 @@ index 36586a9..670e04a 100644
 +	static void preload(const char *filename, int logicalScale = 1);
 +	static void preloadClear();
 +	static void preloadDrop(const char *filename, int logicalScale = 1);
++	static void preloadPump(double budgetMs = -1.0, bool idle = false);
++	static void preloadUploadSettings(double budgetMs, long long maxBytes);
++	static void preloadUploadInfo(double *budgetMs, unsigned long long *maxBytes, unsigned long long *usedBytes);
 +	static void preloadLimits(int *maxDone, unsigned long long *maxBytes);
  	void setPixel(int x, int y, const Color &color);
      
      bool getRaw(void *output, int output_size);
+diff --git a/src/display/graphics.cpp b/src/display/graphics.cpp
+index 7ca41c43..e9bd8963 100644
+--- a/src/display/graphics.cpp
++++ b/src/display/graphics.cpp
+@@ -705,6 +705,14 @@ struct FPSLimiter {
+     }
+     
+     void setDesiredFPS(uint16_t value) { tpf = tickFreq / value; }
++
++    /* ARC: ms left until delay() would end the frame (0 when the limiter is off) */
++    double spareMs() const {
++        if (disabled)
++            return 0.0;
++        int64_t toDelay = tpf - (int64_t)(SDL_GetPerformanceCounter() - lastTickCount) - adj.idealDiff;
++        return toDelay > 0 ? (double)toDelay * 1000.0 / (double)tickFreq : 0.0;
++    }
+     
+     void delay() {
+         if (disabled)
+@@ -1002,6 +1010,13 @@ struct GraphicsPrivate {
+     }
+     
+     void swapGLBuffer() {
++        /* ARC: spend the time the limiter would sleep on uploading preloaded pictures, keeping a margin */
++        {
++            double spare = fpsLimiter.spareMs() - 1.5;
++            if (spare > 0.5)
++                Bitmap::preloadPump(std::min(spare, 20.0), true);
++        }
++
+         fpsLimiter.delay();
+         SDL_GL_SwapWindow(threadData->window);
+         
+@@ -1202,6 +1217,8 @@ void Graphics::update(bool checkForShutdown) {
+         p->checkShutDownReset();
+     
+     p->checkSyncLock();
++
++    Bitmap::preloadPump();
+     
+     
+ #ifdef MKXPZ_STEAM
