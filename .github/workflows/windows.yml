@@ -130,6 +130,14 @@ jobs:
           git apply ../patchrepo/windows-engine/bitmap-smooth.patch
           git diff --stat
 
+      - name: Apply movie bitmap patch
+        shell: bash
+        run: |
+          cd mkxp-z
+          git apply --check ../patchrepo/windows-engine/movie-bitmap.patch
+          git apply ../patchrepo/windows-engine/movie-bitmap.patch
+          git diff --stat
+
       - uses: msys2/setup-msys2@v2
         with:
           msystem: mingw64

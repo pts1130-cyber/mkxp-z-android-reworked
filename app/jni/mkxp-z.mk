@@ -106,6 +106,7 @@ LOCAL_SRC_FILES := \
 	$(LOCAL_PATH)/binding/window-binding.cpp \
 	$(LOCAL_PATH)/binding/windowvx-binding.cpp \
 	$(LOCAL_PATH)/binding/particlelayer-binding.cpp \
+	$(LOCAL_PATH)/binding/moviebitmap-binding.cpp \
 	$(LOCAL_PATH)/binding/android-binding.cpp \
 	$(LOCAL_PATH)/binding/cusl-binding.cpp \
 	$(LOCAL_PATH)/binding/http-binding.cpp \
