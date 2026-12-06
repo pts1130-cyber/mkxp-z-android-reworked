@@ -92,6 +92,18 @@ Shader::UserSplice::~UserSplice()
 	userSpliceSource = 0;
 }
 
+static const char *fragDefineSource;
+
+Shader::FragDefine::FragDefine(const char *defines)
+{
+	fragDefineSource = defines;
+}
+
+Shader::FragDefine::~FragDefine()
+{
+	fragDefineSource = 0;
+}
+
 const std::string &Shader::lastLog()
 {
 	return shaderLastLog;
@@ -167,8 +179,8 @@ static void setupShaderSource(GLuint shader, GLenum type, const unsigned char *b
 	static const char glesDefine[] = "#define GLSLES\n";
 	static const char fragDefine[] = "#define FRAGMENT_SHADER\n";
 
-	const GLchar *shaderSrc[9];
-	GLint shaderSrcSize[9];
+	const GLchar *shaderSrc[10];
+	GLint shaderSrcSize[10];
 	size_t i = 0;
 
 	if (gl.glsles)
@@ -193,6 +205,13 @@ static void setupShaderSource(GLuint shader, GLenum type, const unsigned char *b
 	shaderSrcSize[i] = Shader::commonHeader().length();
 #endif
 	++i;
+
+	if (type == GL_FRAGMENT_SHADER && fragDefineSource)
+	{
+		shaderSrc[i] = fragDefineSource;
+		shaderSrcSize[i] = (GLint) strlen(fragDefineSource);
+		++i;
+	}
 
 	static const char marker[] = "/*ARC_USER*/";
 	const char *b = (const char *) body;
@@ -605,6 +624,20 @@ void SpriteShader::setPatternZoom(const Vec2 &zoom)
 void SpriteShader::setInvert(bool value)
 {
     gl.Uniform1i(u_invert, value);
+}
+
+SpriteUpscaleShader::SpriteUpscaleShader()
+{
+	GET_U(upRect);
+	GET_U(upTexInv);
+	GET_U(upDot);
+}
+
+void SpriteUpscaleShader::setUpscale(const Vec4 &rect, const Vec2 &texInv, float dot)
+{
+	setVec4Uniform(u_upRect, rect);
+	setVec2Uniform(u_upTexInv, texInv);
+	gl.Uniform1f(u_upDot, dot);
 }
 
 

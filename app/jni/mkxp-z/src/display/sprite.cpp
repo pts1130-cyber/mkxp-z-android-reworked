@@ -117,6 +117,7 @@ struct SpritePrivate
     FloatRect meshSrc;
     int meshDot;
     MeshDot dotArea;
+    float pixelUpscale;
     TEXFBO dotTex;
     Quad *dotQuad;
     float dotMat[16];
@@ -148,6 +149,7 @@ struct SpritePrivate
     materialRect(&materialRectTmp),
     meshArray(0),
     meshDot(0),
+    pixelUpscale(0.f),
     dotQuad(0),
     isVisible(false),
     color(&tmp.color),
@@ -677,6 +679,18 @@ int Sprite::getMeshDot() const
     return p->meshDot;
 }
 
+void Sprite::setPixelUpscale(float value)
+{
+    guardDisposed();
+    p->pixelUpscale = clamp(value, 0.f, (float) PixelUpscaleMaxDot);
+}
+
+float Sprite::getPixelUpscale() const
+{
+    guardDisposed();
+    return p->pixelUpscale;
+}
+
 int Sprite::getMeshCols() const
 {
     guardDisposed();
@@ -959,6 +973,31 @@ bool Sprite::materialAvailable()
     return getMaterialShader() != 0;
 }
 
+static SpriteUpscaleShader *upscaleShader;
+static bool upscaleShaderFailed;
+static const char upscaleDefine[] = "#define ARC_UPSCALE 1\n";
+
+static SpriteUpscaleShader *getUpscaleShader()
+{
+    if (upscaleShader || upscaleShaderFailed)
+        return upscaleShader;
+
+    try {
+        Shader::FragDefine def(upscaleDefine);
+        upscaleShader = new SpriteUpscaleShader();
+    } catch (const Exception &e) {
+        upscaleShaderFailed = true;
+        Debug() << "Sprite pixel upscale shader unavailable:" << e.msg;
+    }
+
+    return upscaleShader;
+}
+
+bool Sprite::pixelUpscaleAvailable()
+{
+    return getUpscaleShader() != 0;
+}
+
 /* Copy of what is already drawn under the current render target,
  * read by material mode 2 for refraction */
 static TEX::ID materialBackTex;
@@ -1040,6 +1079,16 @@ void Sprite::draw()
     if (useMaterial && !userMaterial)
         user = 0;
 
+    /* pixel_upscale: source dots magnified past 2x go through the dot rule */
+    SpriteUpscaleShader *up = 0;
+    if (p->pixelUpscale > 0.f && !useMaterial && !user && !dot &&
+        !p->bitmap->getSmooth() && !p->bitmap->isMega())
+    {
+        const Vec2 &sc = p->trans.getScale();
+        if (std::max(fabsf(sc.x), fabsf(sc.y)) * p->pixelUpscale > 2.f)
+            up = getUpscaleShader();
+    }
+
     if (useMaterial)
     {
         SpriteMaterialShader &shader = userMaterial ? *userMaterial : *materialShader;
@@ -1108,9 +1157,10 @@ void Sprite::draw()
 
         base = &shader;
     }
-    else if (renderEffect || user)
+    else if (renderEffect || user || up)
     {
-        SpriteShader &shader = user ? *user->spriteShader() : shState->shaders().sprite;
+        SpriteShader &shader = user ? *user->spriteShader() :
+                               up ? *up : shState->shaders().sprite;
         
         shader.bind();
         shader.applyViewportProj();
@@ -1145,6 +1195,14 @@ void Sprite::draw()
         
         if (user)
             p->applyUser(user, shader);
+        
+        if (up)
+        {
+            const FloatRect r = p->userSrcRect();
+            const TEXFBO &tb = p->bitmap->getGLTypes();
+            up->setUpscale(Vec4(r.x, r.y, r.w, r.h), Vec2(1.f / tb.width, 1.f / tb.height),
+                           p->pixelUpscale);
+        }
         
         base = &shader;
     }

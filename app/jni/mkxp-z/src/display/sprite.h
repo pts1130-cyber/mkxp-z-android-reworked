@@ -101,6 +101,10 @@ public:
 	enum { MeshMaxDot = 4 };
 	void setMeshDot(int value);
 	int getMeshDot() const;
+	enum { PixelUpscaleMaxDot = 16 };
+	void setPixelUpscale(float value);
+	float getPixelUpscale() const;
+	static bool pixelUpscaleAvailable();
 
 	void initDynAttribs();
 

@@ -1,1 +1,2 @@
 windows-engine/user-shader.patch -text
+windows-engine/pixel-upscale.patch -text

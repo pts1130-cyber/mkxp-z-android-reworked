@@ -50,6 +50,13 @@ public:
 		~UserSplice();
 	};
 
+	/* While alive, fragment shaders get these lines after the common header */
+	struct FragDefine
+	{
+		FragDefine(const char *defines);
+		~FragDefine();
+	};
+
 	static const std::string &lastLog();
 
 protected:
@@ -214,6 +221,18 @@ public:
 private:
 	GLint u_spriteMat, u_tone, u_opacity, u_color, u_bushDepth, u_bushOpacity, u_pattern, u_renderPattern,
     u_patternBlendType, u_patternSizeInv, u_patternTile, u_patternOpacity, u_patternScroll, u_patternZoom, u_invert;
+};
+
+/* sprite.frag built with ARC_UPSCALE: pixel-art magnification of the source dots */
+class SpriteUpscaleShader : public SpriteShader
+{
+public:
+	SpriteUpscaleShader();
+
+	void setUpscale(const Vec4 &rect, const Vec2 &texInv, float dot);
+
+private:
+	GLint u_upRect, u_upTexInv, u_upDot;
 };
 
 class SpriteMaterialShader : public ShaderBase

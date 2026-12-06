@@ -257,6 +257,39 @@ RB_METHOD(spriteGetMeshDot) {
     return INT2FIX(value);
 }
 
+RB_METHOD(spriteGetPixelUpscale) {
+    RB_UNUSED_PARAM;
+    
+    Sprite *s = getPrivateData<Sprite>(self);
+    
+    float value = 0.f;
+    GUARD_EXC(value = s->getPixelUpscale();)
+    
+    return rb_float_new(value);
+}
+
+/* true = one texel per source dot, a number = texels per source dot, false/nil = off */
+RB_METHOD(spriteSetPixelUpscale) {
+    rb_check_argc(argc, 1);
+    
+    Sprite *s = getPrivateData<Sprite>(self);
+    
+    VALUE v = argv[0];
+    float value = (NIL_P(v) || v == Qfalse) ? 0.f : (v == Qtrue) ? 1.f : (float) NUM2DBL(v);
+    GFX_GUARD_EXC(s->setPixelUpscale(value);)
+    
+    return argv[0];
+}
+
+RB_METHOD(spritePixelUpscaleAvailable) {
+    RB_UNUSED_PARAM;
+    
+    bool value = false;
+    GFX_GUARD_EXC(value = Sprite::pixelUpscaleAvailable();)
+    
+    return rb_bool_new(value);
+}
+
 RB_METHOD(spriteSetMeshDot) {
     rb_check_argc(argc, 1);
     
@@ -353,6 +386,9 @@ void spriteBindingInit() {
     _rb_define_method(klass, "mesh_uv_offsets=", spriteSetMeshUVOffsets);
     _rb_define_method(klass, "mesh_dot", spriteGetMeshDot);
     _rb_define_method(klass, "mesh_dot=", spriteSetMeshDot);
+    _rb_define_method(klass, "pixel_upscale", spriteGetPixelUpscale);
+    _rb_define_method(klass, "pixel_upscale=", spriteSetPixelUpscale);
+    rb_define_singleton_method(klass, "pixel_upscale_available?", RUBY_METHOD_FUNC(spritePixelUpscaleAvailable), -1);
     rb_define_const(klass, "MESH_MAX_CELLS", INT2FIX(Sprite::MeshMaxCells));
     rb_define_const(klass, "MESH_MAX_DOT", INT2FIX(Sprite::MeshMaxDot));
     
