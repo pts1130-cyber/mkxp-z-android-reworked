@@ -177,6 +177,9 @@ public:
 	/* Adds 'rect' to tainted area */
 	void taintArea(const IntRect &rect);
 
+	/* ARC: something outside Bitmap drew into getGLTypes().fbo */
+	void gpuDrawn();
+
 	sigslot::signal<> modified;
 
 	static int maxSize();

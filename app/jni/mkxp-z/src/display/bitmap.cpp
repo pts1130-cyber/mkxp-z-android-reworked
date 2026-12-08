@@ -3409,6 +3409,12 @@ void Bitmap::taintArea(const IntRect &rect)
     p->addTaintedArea(rect);
 }
 
+void Bitmap::gpuDrawn()
+{
+    guardDisposed();
+    p->onModified();
+}
+
 int Bitmap::maxSize(){
     return glState.caps.maxTexSize;
 }

@@ -99,6 +99,7 @@ void graphicsBindingInit();
 
 void fileIntBindingInit();
 void particleLayerBindingInit();
+void mesh3dBindingInit();
 void movieBitmapBindingInit();
 
 #ifdef MKXPZ_BUILD_ANDROID
@@ -190,6 +191,7 @@ static void mriBindingInit()
 
 	fileIntBindingInit();
 	particleLayerBindingInit();
+	mesh3dBindingInit();
 	movieBitmapBindingInit();
 
 #ifdef MKXPZ_BUILD_ANDROID
