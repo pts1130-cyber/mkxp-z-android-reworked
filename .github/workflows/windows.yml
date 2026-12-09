@@ -170,6 +170,14 @@ jobs:
           git apply ../patchrepo/windows-engine/mesh3d-mip.patch
           git diff --stat
 
+      - name: Apply Mesh3D premultiplied blend patch
+        shell: bash
+        run: |
+          cd mkxp-z
+          git apply --check ../patchrepo/windows-engine/mesh3d-premul.patch
+          git apply ../patchrepo/windows-engine/mesh3d-premul.patch
+          git diff --stat
+
       - uses: msys2/setup-msys2@v2
         with:
           msystem: mingw64

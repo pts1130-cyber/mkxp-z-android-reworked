@@ -2,3 +2,4 @@ windows-engine/user-shader.patch -text
 windows-engine/pixel-upscale.patch -text
 windows-engine/upscale-rule.patch -text
 windows-engine/mesh3d-mip.patch -text
+windows-engine/mesh3d-premul.patch -text

@@ -8,6 +8,9 @@
 ** Opaque and blended groups whose picture size the GL can mipmap sample a
 ** mipmapped copy instead (trilinear, anisotropic when offered), so far,
 ** minified ground does not shimmer when the camera moves.
+** Blended groups are drawn premultiplied and the target is turned back to
+** straight alpha afterwards, so a half transparent picture on a cleared
+** Bitmap shows its own colour, not a darkened one, when a sprite draws it.
 */
 
 #include "mesh3d.h"
@@ -442,6 +445,149 @@ bool m3dFinite(float v)
 	return v == v && v - v == 0.0f;
 }
 
+const char unpremulFrag[] =
+"#if defined(GLSLES) && !defined(GL_FRAGMENT_PRECISION_HIGH)\n"
+"#define HP mediump\n"
+"#else\n"
+"#define HP highp\n"
+"#endif\n"
+"uniform sampler2D texture;\n"
+"varying HP vec2 v_uv;\n"
+"void main()\n"
+"{\n"
+"	vec4 c = texture2D(texture, v_uv);\n"
+"	gl_FragColor = c.a > 0.0 ? vec4(min(c.rgb / c.a, 1.0), c.a) : vec4(0.0);\n"
+"}\n";
+
+class UnpremulShader : public Shader
+{
+public:
+	UnpremulShader()
+	{
+		Shader::init((const unsigned char *) meshVert, sizeof(meshVert) - 1,
+		             (const unsigned char *) unpremulFrag, sizeof(unpremulFrag) - 1,
+		             "mesh3d", "mesh3d_unpremul", "Mesh3DUnpremulShader");
+
+		u_mvp = gl.GetUniformLocation(program, "mvp");
+		u_tex = gl.GetUniformLocation(program, "texture");
+	}
+
+	GLint u_mvp, u_tex;
+};
+
+UnpremulShader *unpremulShader;
+bool unpremulFailed;
+
+UnpremulShader *getUnpremulShader()
+{
+	if (unpremulShader || unpremulFailed)
+		return unpremulShader;
+
+	try {
+		unpremulShader = new UnpremulShader();
+	} catch (const Exception &e) {
+		unpremulFailed = true;
+		Debug() << "Mesh3D unpremultiply shader unavailable:" << e.msg;
+	}
+
+	return unpremulShader;
+}
+
+const float identityMat[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+
+/* Whole-target quad for the alpha passes; its texture coordinates cover w x h of a texW x texH copy */
+struct PassQuad
+{
+	GLMeta::VAO vao;
+	bool ready;
+} passQuad;
+
+void drawPassQuad(float su, float sv)
+{
+	if (!passQuad.ready)
+	{
+		passQuad.vao.attr = meshAttr;
+		passQuad.vao.attrCount = sizeof(meshAttr) / sizeof(meshAttr[0]);
+		passQuad.vao.vertSize = sizeof(MeshVertex);
+		passQuad.vao.vbo = VBO::gen();
+		passQuad.vao.ibo = IBO::gen();
+		GLMeta::vaoInit(passQuad.vao);
+		passQuad.ready = true;
+	}
+
+	/* the mesh vertex shader flips y, so v runs from 1 at y = -1 to 0 at y = 1 */
+	const MeshVertex v[4] =
+	{
+		{ -1, -1, 0, 0,  sv, 1, 1, 1, 1 },
+		{  1, -1, 0, su, sv, 1, 1, 1, 1 },
+		{ -1,  1, 0, 0,  0,  1, 1, 1, 1 },
+		{  1,  1, 0, su, 0,  1, 1, 1, 1 },
+	};
+	const GLushort idx[6] = { 0, 1, 2, 2, 1, 3 };
+
+	GLMeta::vaoBind(passQuad.vao);
+	VBO::bind(passQuad.vao.vbo);
+	VBO::uploadData(sizeof(v), v);
+	IBO::bind(passQuad.vao.ibo);
+	IBO::uploadData(sizeof(idx), idx);
+	gl.DrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+	GLMeta::vaoUnbind(passQuad.vao);
+}
+
+/* Bound target: rgb *= a in place, so straight content can take premultiplied blending */
+void premultiplyTarget(MeshShader *shader)
+{
+	shader->bind();
+	gl.UniformMatrix4fv(shader->u_mvp, 1, GL_FALSE, identityMat);
+	gl.Uniform1f(shader->u_useTex, 0.0f);
+	gl.Uniform1f(shader->u_alpha, 2.0f);
+	gl.Uniform4f(shader->u_tint, 1, 1, 1, 1);
+	gl.Uniform3f(shader->u_add, 0, 0, 0);
+
+	glState.blend.set(true);
+	gl.BlendEquation(GL_FUNC_ADD);
+	gl.BlendFuncSeparate(GL_ZERO, GL_DST_ALPHA, GL_ZERO, GL_ONE);
+	drawPassQuad(1, 1);
+	glState.blendMode.refresh();
+}
+
+/* Copy of the target the unpremultiply pass reads; grows, never shrinks */
+struct CopyTex
+{
+	TEX::ID tex;
+	int w, h;
+} copyTex;
+
+/* Bound target: rgb /= a (a = 0 gives 0), back to the straight alpha sprites expect */
+void unpremultiplyTarget(int w, int h)
+{
+	UnpremulShader *shader = getUnpremulShader();
+	if (!shader)
+		return;
+
+	if (copyTex.w < w || copyTex.h < h)
+	{
+		if (copyTex.w == 0)
+			copyTex.tex = TEX::gen();
+		copyTex.w = std::max(copyTex.w, w);
+		copyTex.h = std::max(copyTex.h, h);
+		TEX::bind(copyTex.tex);
+		TEX::allocEmpty(copyTex.w, copyTex.h);
+		TEX::setRepeat(false);
+		TEX::setSmooth(false);
+	}
+
+	TEX::bind(copyTex.tex);
+	gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+
+	shader->bind();
+	gl.UniformMatrix4fv(shader->u_mvp, 1, GL_FALSE, identityMat);
+	gl.Uniform1i(shader->u_tex, 0);
+
+	glState.blend.set(false);
+	drawPassQuad((float) w / copyTex.w, (float) h / copyTex.h);
+}
+
 } // namespace
 
 struct MeshGroup
@@ -636,17 +782,35 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 	glState.blend.pushSet(false);
 	glState.blendMode.pushSet(BlendNormal);
 
+	/* Blended groups are drawn premultiplied (BlendNormal scales the source by its alpha but
+	 * not the target), then the target is turned back to straight alpha */
+	bool blendGroups = false;
+	if (p->vaoReady && p->vertexCount > 0)
+		for (size_t i = 0; i < p->groups.size(); ++i)
+		{
+			const MeshGroup &g = p->groups[i];
+			if (g.visible && g.count > 0 && g.first < p->vertexCount && g.alpha == AlphaBlend)
+			{
+				blendGroups = true;
+				break;
+			}
+		}
+
 	df.DepthMask(GL_TRUE);
 
 	if (clearColor)
 	{
-		glState.clearColor.pushSet(Vec4(clearColor[0], clearColor[1], clearColor[2], clearColor[3]));
+		const float k = blendGroups ? clearColor[3] : 1.0f;
+		glState.clearColor.pushSet(Vec4(clearColor[0] * k, clearColor[1] * k, clearColor[2] * k, clearColor[3]));
 		gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 		glState.clearColor.pop();
 	}
-	else if (!keepDepth)
+	else
 	{
-		gl.Clear(GL_DEPTH_BUFFER_BIT);
+		if (!keepDepth)
+			gl.Clear(GL_DEPTH_BUFFER_BIT);
+		if (blendGroups)
+			premultiplyTarget(shader);
 	}
 
 	gl.Enable(GL_DEPTH_TEST);
@@ -723,6 +887,10 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 
 	df.DepthMask(GL_TRUE);
 	gl.Disable(GL_DEPTH_TEST);
+
+	if (blendGroups)
+		unpremultiplyTarget(w, h);
+
 	unbindDepth();
 
 	glState.blendMode.pop();
