@@ -105,6 +105,10 @@ public:
 	void setPixelUpscale(float value);
 	float getPixelUpscale() const;
 	static bool pixelUpscaleAvailable();
+	/* 1 = EPX twice (default), 2 = xBR-lv2 */
+	enum { PixelUpscaleRules = 2 };
+	void setPixelUpscaleRule(int value);
+	int getPixelUpscaleRule() const;
 
 	void initDynAttribs();
 

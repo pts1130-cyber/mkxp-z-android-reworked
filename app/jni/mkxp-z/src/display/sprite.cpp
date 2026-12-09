@@ -118,6 +118,7 @@ struct SpritePrivate
     int meshDot;
     MeshDot dotArea;
     float pixelUpscale;
+    int pixelUpscaleRule;
     TEXFBO dotTex;
     Quad *dotQuad;
     float dotMat[16];
@@ -150,6 +151,7 @@ struct SpritePrivate
     meshArray(0),
     meshDot(0),
     pixelUpscale(0.f),
+    pixelUpscaleRule(1),
     dotQuad(0),
     isVisible(false),
     color(&tmp.color),
@@ -691,6 +693,18 @@ float Sprite::getPixelUpscale() const
     return p->pixelUpscale;
 }
 
+void Sprite::setPixelUpscaleRule(int value)
+{
+    guardDisposed();
+    p->pixelUpscaleRule = clamp(value, 1, (int) PixelUpscaleRules);
+}
+
+int Sprite::getPixelUpscaleRule() const
+{
+    guardDisposed();
+    return p->pixelUpscaleRule;
+}
+
 int Sprite::getMeshCols() const
 {
     guardDisposed();
@@ -973,24 +987,33 @@ bool Sprite::materialAvailable()
     return getMaterialShader() != 0;
 }
 
-static SpriteUpscaleShader *upscaleShader;
-static bool upscaleShaderFailed;
-static const char upscaleDefine[] = "#define ARC_UPSCALE 1\n";
+static SpriteUpscaleShader *upscaleShader[Sprite::PixelUpscaleRules];
+static bool upscaleShaderFailed[Sprite::PixelUpscaleRules];
+static const char *const upscaleDefine[Sprite::PixelUpscaleRules] = {
+    "#define ARC_UPSCALE 1\n",
+    "#define ARC_UPSCALE 1\n#define ARC_UPSCALE_RULE 2\n"
+};
 
-static SpriteUpscaleShader *getUpscaleShader()
+/* a rule whose shader does not compile falls back to rule 1 */
+static SpriteUpscaleShader *getUpscaleShader(int rule = 1)
 {
-    if (upscaleShader || upscaleShaderFailed)
-        return upscaleShader;
+    const int i = clamp(rule, 1, (int) Sprite::PixelUpscaleRules) - 1;
 
-    try {
-        Shader::FragDefine def(upscaleDefine);
-        upscaleShader = new SpriteUpscaleShader();
-    } catch (const Exception &e) {
-        upscaleShaderFailed = true;
-        Debug() << "Sprite pixel upscale shader unavailable:" << e.msg;
+    if (!upscaleShader[i] && !upscaleShaderFailed[i])
+    {
+        try {
+            Shader::FragDefine def(upscaleDefine[i]);
+            upscaleShader[i] = new SpriteUpscaleShader();
+        } catch (const Exception &e) {
+            upscaleShaderFailed[i] = true;
+            Debug() << "Sprite pixel upscale shader unavailable, rule" << (i + 1) << ":" << e.msg;
+        }
     }
 
-    return upscaleShader;
+    if (!upscaleShader[i] && i > 0)
+        return getUpscaleShader(1);
+
+    return upscaleShader[i];
 }
 
 bool Sprite::pixelUpscaleAvailable()
@@ -1086,7 +1109,7 @@ void Sprite::draw()
     {
         const Vec2 &sc = p->trans.getScale();
         if (std::max(fabsf(sc.x), fabsf(sc.y)) * p->pixelUpscale > 2.f)
-            up = getUpscaleShader();
+            up = getUpscaleShader(p->pixelUpscaleRule);
     }
 
     if (useMaterial)

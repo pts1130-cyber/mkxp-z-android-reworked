@@ -67,7 +67,9 @@ vec3 blendSubtract(vec3 base, vec3 blend, float opacity) {
 #ifdef ARC_UPSCALE
 /* Pixel-art magnification of the source dots (only existing colours, no blending).
  * 1: EPX applied twice (4x decision), nearest beyond  2: xBR-lv2 corner rules, no blending */
+#ifndef ARC_UPSCALE_RULE
 #define ARC_UPSCALE_RULE 1
+#endif
 
 uniform vec4 upRect;
 uniform vec2 upTexInv;

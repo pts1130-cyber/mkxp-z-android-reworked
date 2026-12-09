@@ -281,6 +281,30 @@ RB_METHOD(spriteSetPixelUpscale) {
     return argv[0];
 }
 
+RB_METHOD(spriteGetPixelUpscaleRule) {
+    RB_UNUSED_PARAM;
+    
+    Sprite *s = getPrivateData<Sprite>(self);
+    
+    int value = 1;
+    GUARD_EXC(value = s->getPixelUpscaleRule();)
+    
+    return INT2FIX(value);
+}
+
+/* 1 = EPX twice (default), 2 = xBR-lv2; nil/false = 1 */
+RB_METHOD(spriteSetPixelUpscaleRule) {
+    rb_check_argc(argc, 1);
+    
+    Sprite *s = getPrivateData<Sprite>(self);
+    
+    VALUE v = argv[0];
+    int value = (NIL_P(v) || v == Qfalse) ? 1 : NUM2INT(v);
+    GFX_GUARD_EXC(s->setPixelUpscaleRule(value);)
+    
+    return argv[0];
+}
+
 RB_METHOD(spritePixelUpscaleAvailable) {
     RB_UNUSED_PARAM;
     
@@ -388,6 +412,8 @@ void spriteBindingInit() {
     _rb_define_method(klass, "mesh_dot=", spriteSetMeshDot);
     _rb_define_method(klass, "pixel_upscale", spriteGetPixelUpscale);
     _rb_define_method(klass, "pixel_upscale=", spriteSetPixelUpscale);
+    _rb_define_method(klass, "pixel_upscale_rule", spriteGetPixelUpscaleRule);
+    _rb_define_method(klass, "pixel_upscale_rule=", spriteSetPixelUpscaleRule);
     rb_define_singleton_method(klass, "pixel_upscale_available?", RUBY_METHOD_FUNC(spritePixelUpscaleAvailable), -1);
     rb_define_const(klass, "MESH_MAX_CELLS", INT2FIX(Sprite::MeshMaxCells));
     rb_define_const(klass, "MESH_MAX_DOT", INT2FIX(Sprite::MeshMaxDot));

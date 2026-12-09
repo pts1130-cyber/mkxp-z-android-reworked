@@ -1,0 +1,170 @@
+diff --git a/binding/sprite-binding.cpp b/binding/sprite-binding.cpp
+index 82c497e6..ea50823d 100644
+--- a/binding/sprite-binding.cpp
++++ b/binding/sprite-binding.cpp
+@@ -290,6 +290,32 @@ RB_METHOD_GUARD(spriteSetPixelUpscale) {
+ }
+ RB_METHOD_GUARD_END
+ 
++RB_METHOD_GUARD(spriteGetPixelUpscaleRule) {
++    RB_UNUSED_PARAM;
++    
++    Sprite *s = getPrivateData<Sprite>(self);
++    
++    int value = 1;
++    GFX_GUARD_EXC(value = s->getPixelUpscaleRule();)
++    
++    return INT2FIX(value);
++}
++RB_METHOD_GUARD_END
++
++/* 1 = EPX twice (default), 2 = xBR-lv2; nil/false = 1 */
++RB_METHOD_GUARD(spriteSetPixelUpscaleRule) {
++    rb_check_argc(argc, 1);
++    
++    Sprite *s = getPrivateData<Sprite>(self);
++    
++    VALUE v = argv[0];
++    int value = (NIL_P(v) || v == Qfalse) ? 1 : NUM2INT(v);
++    GFX_GUARD_EXC(s->setPixelUpscaleRule(value);)
++    
++    return argv[0];
++}
++RB_METHOD_GUARD_END
++
+ RB_METHOD_GUARD(spritePixelUpscaleAvailable) {
+     RB_UNUSED_PARAM;
+     
+@@ -401,6 +427,8 @@ void spriteBindingInit() {
+     _rb_define_method(klass, "mesh_dot=", spriteSetMeshDot);
+     _rb_define_method(klass, "pixel_upscale", spriteGetPixelUpscale);
+     _rb_define_method(klass, "pixel_upscale=", spriteSetPixelUpscale);
++    _rb_define_method(klass, "pixel_upscale_rule", spriteGetPixelUpscaleRule);
++    _rb_define_method(klass, "pixel_upscale_rule=", spriteSetPixelUpscaleRule);
+     rb_define_singleton_method(klass, "pixel_upscale_available?", RUBY_METHOD_FUNC(spritePixelUpscaleAvailable), -1);
+     rb_define_const(klass, "MESH_MAX_CELLS", INT2FIX(Sprite::MeshMaxCells));
+     rb_define_const(klass, "MESH_MAX_DOT", INT2FIX(Sprite::MeshMaxDot));
+diff --git a/shader/sprite.frag b/shader/sprite.frag
+index 72d22afc..e1525b1f 100644
+--- a/shader/sprite.frag
++++ b/shader/sprite.frag
+@@ -70,7 +70,9 @@ vec3 blendSubtract(vec3 base, vec3 blend, float opacity) {
+ #ifdef ARC_UPSCALE
+ /* Pixel-art magnification of the source dots (only existing colours, no blending).
+  * 1: EPX applied twice (4x decision), nearest beyond  2: xBR-lv2 corner rules, no blending */
++#ifndef ARC_UPSCALE_RULE
+ #define ARC_UPSCALE_RULE 1
++#endif
+ 
+ uniform vec4 upRect;
+ uniform vec2 upTexInv;
+diff --git a/src/display/sprite.cpp b/src/display/sprite.cpp
+index e9cb15eb..531de2d9 100644
+--- a/src/display/sprite.cpp
++++ b/src/display/sprite.cpp
+@@ -130,6 +130,7 @@ struct SpritePrivate
+     SimpleQuadArray *meshArray;
+     int meshDot;
+     float pixelUpscale;
++    int pixelUpscaleRule;
+     MeshDot dotArea;
+     TEXFBO dotTex;
+     Quad *dotQuad;
+@@ -167,6 +168,7 @@ struct SpritePrivate
+     meshArray(0),
+     meshDot(0),
+     pixelUpscale(0.f),
++    pixelUpscaleRule(1),
+     dotQuad(0),
+     isVisible(false),
+     color(&tmp.color),
+@@ -917,6 +919,18 @@ float Sprite::getPixelUpscale() const
+     return p->pixelUpscale;
+ }
+ 
++void Sprite::setPixelUpscaleRule(int value)
++{
++    guardDisposed();
++    p->pixelUpscaleRule = clamp(value, 1, (int) PixelUpscaleRules);
++}
++
++int Sprite::getPixelUpscaleRule() const
++{
++    guardDisposed();
++    return p->pixelUpscaleRule;
++}
++
+ int Sprite::getMeshCols() const
+ {
+     guardDisposed();
+@@ -1221,24 +1235,33 @@ bool Sprite::materialAvailable()
+     return getMaterialShader() != 0;
+ }
+ 
+-static SpriteUpscaleShader *upscaleShader;
+-static bool upscaleShaderFailed;
+-static const char upscaleDefine[] = "#define ARC_UPSCALE 1\n";
++static SpriteUpscaleShader *upscaleShader[Sprite::PixelUpscaleRules];
++static bool upscaleShaderFailed[Sprite::PixelUpscaleRules];
++static const char *const upscaleDefine[Sprite::PixelUpscaleRules] = {
++    "#define ARC_UPSCALE 1\n",
++    "#define ARC_UPSCALE 1\n#define ARC_UPSCALE_RULE 2\n"
++};
+ 
+-static SpriteUpscaleShader *getUpscaleShader()
++/* a rule whose shader does not compile falls back to rule 1 */
++static SpriteUpscaleShader *getUpscaleShader(int rule = 1)
+ {
+-    if (upscaleShader || upscaleShaderFailed)
+-        return upscaleShader;
++    const int i = clamp(rule, 1, (int) Sprite::PixelUpscaleRules) - 1;
+ 
+-    try {
+-        Shader::FragDefine def(upscaleDefine);
+-        upscaleShader = new SpriteUpscaleShader();
+-    } catch (const Exception &e) {
+-        upscaleShaderFailed = true;
+-        Debug() << "Sprite pixel upscale shader unavailable:" << e.msg;
++    if (!upscaleShader[i] && !upscaleShaderFailed[i])
++    {
++        try {
++            Shader::FragDefine def(upscaleDefine[i]);
++            upscaleShader[i] = new SpriteUpscaleShader();
++        } catch (const Exception &e) {
++            upscaleShaderFailed[i] = true;
++            Debug() << "Sprite pixel upscale shader unavailable, rule" << (i + 1) << ":" << e.msg;
++        }
+     }
+ 
+-    return upscaleShader;
++    if (!upscaleShader[i] && i > 0)
++        return getUpscaleShader(1);
++
++    return upscaleShader[i];
+ }
+ 
+ bool Sprite::pixelUpscaleAvailable()
+@@ -1368,7 +1391,7 @@ void Sprite::draw()
+     {
+         const Vec2 &sc = p->trans.getScale();
+         if (std::max(fabsf(sc.x), fabsf(sc.y)) * p->pixelUpscale > 2.f)
+-            up = getUpscaleShader();
++            up = getUpscaleShader(p->pixelUpscaleRule);
+     }
+ 
+     if (up)
+diff --git a/src/display/sprite.h b/src/display/sprite.h
+index efcb4c44..56a32b1c 100644
+--- a/src/display/sprite.h
++++ b/src/display/sprite.h
+@@ -105,6 +105,10 @@ public:
+ 	void setPixelUpscale(float value);
+ 	float getPixelUpscale() const;
+ 	static bool pixelUpscaleAvailable();
++	/* 1 = EPX twice (default), 2 = xBR-lv2 */
++	enum { PixelUpscaleRules = 2 };
++	void setPixelUpscaleRule(int value);
++	int getPixelUpscaleRule() const;
+ 
+ 	void initDynAttribs();
+ 
