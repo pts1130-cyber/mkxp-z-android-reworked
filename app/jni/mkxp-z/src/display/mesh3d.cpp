@@ -5,6 +5,9 @@
 ** camera matrix and a depth buffer. Wrapping and filtering are done in the
 ** fragment shader so non power of two pictures can repeat on GLES2 and the
 ** texture state shared with the rest of the engine is never changed.
+** Opaque and blended groups whose picture size the GL can mipmap sample a
+** mipmapped copy instead (trilinear, anisotropic when offered), so far,
+** minified ground does not shimmer when the camera moves.
 */
 
 #include "mesh3d.h"
@@ -23,7 +26,9 @@
 #include <SDL_video.h>
 
 #include <algorithm>
+#include <map>
 #include <math.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <string.h>
 #include <vector>
@@ -48,6 +53,18 @@
 #endif
 #ifndef GL_DEPTH_BUFFER_BIT
 #define GL_DEPTH_BUFFER_BIT 0x00000100
+#endif
+#ifndef GL_LINEAR_MIPMAP_LINEAR
+#define GL_LINEAR_MIPMAP_LINEAR 0x2703
+#endif
+#ifndef GL_MIRRORED_REPEAT
+#define GL_MIRRORED_REPEAT 0x8370
+#endif
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#endif
+#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
 #endif
 
 #ifdef GLES2_HEADER
@@ -155,6 +172,132 @@ void unbindDepth()
 	df.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
 }
 
+struct MipFuns
+{
+	void (M3D_CALL *GenerateMipmap)(GLenum);
+	void (M3D_CALL *TexParameterf)(GLenum, GLenum, GLfloat);
+	void (M3D_CALL *GetFloatv)(GLenum, GLfloat *);
+
+	bool loaded;
+	bool ok;
+	bool npot;
+	float aniso;
+};
+
+MipFuns mf;
+
+bool loadMipFuns()
+{
+	if (mf.loaded)
+		return mf.ok;
+
+	mf.loaded = true;
+	*(void **) &mf.GenerateMipmap = getProc("glGenerateMipmap");
+	*(void **) &mf.TexParameterf = getProc("glTexParameterf");
+	*(void **) &mf.GetFloatv = getProc("glGetFloatv");
+	mf.ok = mf.GenerateMipmap != 0;
+
+	/* GLES2 mipmaps only power of two pictures unless the GL says otherwise */
+	int esMajor = 0;
+	const char *ver = (const char *) gl.GetString(GL_VERSION);
+	if (ver)
+	{
+		const char *es = strstr(ver, "OpenGL ES ");
+		if (es)
+			sscanf(es + 10, "%d", &esMajor);
+	}
+	mf.npot = !gl.glsles || esMajor >= 3 || SDL_GL_ExtensionSupported("GL_OES_texture_npot");
+
+	mf.aniso = 0.f;
+	if (mf.TexParameterf && mf.GetFloatv && SDL_GL_ExtensionSupported("GL_EXT_texture_filter_anisotropic"))
+	{
+		GLfloat m = 0.f;
+		mf.GetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &m);
+		mf.aniso = std::min(m, 4.0f);
+	}
+
+	if (!mf.ok)
+		Debug() << "Mesh3D: glGenerateMipmap missing, no mipmaps";
+
+	return mf.ok;
+}
+
+/* Mipmapped copy of one picture, refreshed when the picture changes, freed with it */
+struct MipTex
+{
+	TEX::ID tex;
+	bool dirty;
+	sigslot::connection mod, gone;
+};
+
+std::map<Bitmap *, MipTex *> mips;
+
+bool isPot(int v)
+{
+	return v > 0 && (v & (v - 1)) == 0;
+}
+
+void dropMip(Bitmap *b)
+{
+	std::map<Bitmap *, MipTex *>::iterator it = mips.find(b);
+	if (it == mips.end())
+		return;
+
+	MipTex *m = it->second;
+	m->mod.disconnect();
+	m->gone.disconnect();
+	TEX::del(m->tex);
+	delete m;
+	mips.erase(it);
+}
+
+/* Bring the copy up to date (binds framebuffers: call before binding the target) */
+MipTex *prepareMip(Bitmap *b)
+{
+	if (!loadMipFuns())
+		return 0;
+
+	const TEXFBO &src = b->getGLTypes();
+	if (src.width <= 0 || src.height <= 0)
+		return 0;
+	if (!mf.npot && (!isPot(src.width) || !isPot(src.height)))
+		return 0;
+
+	MipTex *m;
+	std::map<Bitmap *, MipTex *>::iterator it = mips.find(b);
+	if (it != mips.end())
+	{
+		m = it->second;
+	}
+	else
+	{
+		m = new MipTex();
+		m->tex = TEX::gen();
+		m->dirty = true;
+		TEX::bind(m->tex);
+		TEX::allocEmpty(src.width, src.height);
+		m->mod = b->modified.connect([m]() { m->dirty = true; });
+		m->gone = b->wasDisposed.connect([b]() { dropMip(b); });
+		mips[b] = m;
+	}
+
+	if (m->dirty)
+	{
+		FBO::bind(src.fbo);
+		TEX::bind(m->tex);
+		gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, src.width, src.height);
+		mf.GenerateMipmap(GL_TEXTURE_2D);
+		m->dirty = false;
+	}
+
+	return m;
+}
+
+GLint wrapMode(int w)
+{
+	return w == 1 ? GL_REPEAT : w == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE;
+}
+
 const char meshVert[] =
 "uniform mat4 mvp;\n"
 "attribute vec3 position;\n"
@@ -182,6 +325,7 @@ const char meshFrag[] =
 "uniform vec2 wrap;\n"
 "uniform float useTex;\n"
 "uniform float smoothTex;\n"
+"uniform float hwTex;\n"
 "uniform float alphaMode;\n"
 "uniform vec4 tint;\n"
 "uniform vec3 addColor;\n"
@@ -207,7 +351,9 @@ const char meshFrag[] =
 "	{\n"
 "		HP vec2 p = v_uv * texSize;\n"
 "		vec4 t;\n"
-"		if (smoothTex > 0.5)\n"
+"		if (hwTex > 0.5)\n"
+"			t = texture2D(texture, v_uv);\n"
+"		else if (smoothTex > 0.5)\n"
 "		{\n"
 "			HP vec2 q = p - 0.5;\n"
 "			HP vec2 i0 = floor(q);\n"
@@ -245,13 +391,14 @@ public:
 		u_wrap = gl.GetUniformLocation(program, "wrap");
 		u_useTex = gl.GetUniformLocation(program, "useTex");
 		u_smooth = gl.GetUniformLocation(program, "smoothTex");
+		u_hw = gl.GetUniformLocation(program, "hwTex");
 		u_alpha = gl.GetUniformLocation(program, "alphaMode");
 		u_tint = gl.GetUniformLocation(program, "tint");
 		u_add = gl.GetUniformLocation(program, "addColor");
 		u_tex = gl.GetUniformLocation(program, "texture");
 	}
 
-	GLint u_mvp, u_texSize, u_wrap, u_useTex, u_smooth, u_alpha, u_tint, u_add, u_tex;
+	GLint u_mvp, u_texSize, u_wrap, u_useTex, u_smooth, u_hw, u_alpha, u_tint, u_add, u_tex;
 };
 
 MeshShader *meshShader;
@@ -466,6 +613,16 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 	if (w <= 0 || h <= 0)
 		return;
 
+	/* mipmapped copies for opaque and blended groups (cutout keeps its exact alpha edge) */
+	std::vector<MipTex *> mip(p->groups.size(), (MipTex *) 0);
+	for (size_t i = 0; i < p->groups.size(); ++i)
+	{
+		const MeshGroup &g = p->groups[i];
+		if (g.visible && g.count > 0 && g.alpha != AlphaCutout &&
+		    g.texture && !g.texture->isDisposed() && g.texture != target)
+			mip[i] = prepareMip(g.texture);
+	}
+
 	FBO::bind(dst.fbo);
 
 	if (!bindDepth(w, h))
@@ -517,12 +674,28 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 			const int count = std::min(g.count, p->vertexCount - g.first);
 			const bool hasTex = g.texture && !g.texture->isDisposed();
 
-			if (hasTex)
+			const bool hw = hasTex && mip[i];
+
+			if (hw)
+			{
+				TEXFBO &src = g.texture->getGLTypes();
+				TEX::bind(mip[i]->tex);
+				gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapMode(g.wrapS));
+				gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapMode(g.wrapT));
+				gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+				gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, g.smooth ? GL_LINEAR : GL_NEAREST);
+				if (mf.aniso > 1.f)
+					mf.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, mf.aniso);
+				gl.Uniform2f(shader->u_texSize, (float) src.width, (float) src.height);
+			}
+			else if (hasTex)
 			{
 				TEXFBO &src = g.texture->getGLTypes();
 				TEX::bind(src.tex);
 				gl.Uniform2f(shader->u_texSize, (float) src.width, (float) src.height);
 			}
+
+			gl.Uniform1f(shader->u_hw, hw ? 1.0f : 0.0f);
 
 			gl.Uniform1f(shader->u_useTex, hasTex ? 1.0f : 0.0f);
 			gl.Uniform2f(shader->u_wrap, (float) g.wrapS, (float) g.wrapT);
