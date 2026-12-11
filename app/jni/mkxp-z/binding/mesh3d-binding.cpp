@@ -8,7 +8,8 @@
 **                          # x y z u v r g b a (v = 0 is the picture's top)
 **   m.add_group(bitmap_or_nil, first, count[, wrap_s = 1, wrap_t = 1,
 **               alpha = 1, smooth = false])   # wrap 0 clamp 1 repeat 2 mirror
-**                          # alpha 0 opaque 1 cutout 2 blend 3 add
+**                          # alpha 0 opaque 1 cutout 2 blend 3 add 4 subtract
+**                          # (subtract: target rgb - rgb * a, target alpha kept)
 **   m.group_visible(i, bool) / m.clear_groups
 **   m.render(target_bitmap, mvp[, clear_color, tint, add, keep_depth])
 **                          # mvp: 16 floats column major; clear_color: Color,

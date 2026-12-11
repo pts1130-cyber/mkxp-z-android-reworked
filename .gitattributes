@@ -3,3 +3,6 @@ windows-engine/pixel-upscale.patch -text
 windows-engine/upscale-rule.patch -text
 windows-engine/mesh3d-mip.patch -text
 windows-engine/mesh3d-premul.patch -text
+windows-engine/mesh3d-sub.patch -text
+windows-engine/ruby-debug-errinfo.patch -text
+app/jni/ruby-debug-errinfo.patch -text

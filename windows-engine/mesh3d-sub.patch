@@ -1,0 +1,50 @@
+diff --git a/binding/mesh3d-binding.cpp b/binding/mesh3d-binding.cpp
+index 29aabc9..f1b1af5 100644
+--- a/binding/mesh3d-binding.cpp
++++ b/binding/mesh3d-binding.cpp
+@@ -8,7 +8,8 @@
+ **                          # x y z u v r g b a (v = 0 is the picture's top)
+ **   m.add_group(bitmap_or_nil, first, count[, wrap_s = 1, wrap_t = 1,
+ **               alpha = 1, smooth = false])   # wrap 0 clamp 1 repeat 2 mirror
+-**                          # alpha 0 opaque 1 cutout 2 blend 3 add
++**                          # alpha 0 opaque 1 cutout 2 blend 3 add 4 subtract
++**                          # (subtract: target rgb - rgb * a, target alpha kept)
+ **   m.group_visible(i, bool) / m.clear_groups
+ **   m.render(target_bitmap, mvp[, clear_color, tint, add, keep_depth])
+ **                          # mvp: 16 floats column major; clear_color: Color,
+diff --git a/src/display/mesh3d.cpp b/src/display/mesh3d.cpp
+index 49f4d8d..3a16ad6 100644
+--- a/src/display/mesh3d.cpp
++++ b/src/display/mesh3d.cpp
+@@ -708,7 +708,7 @@ int Mesh3D::addGroup(Bitmap *texture, int first, int count,
+ 	g.count -= g.count % 3;
+ 	g.wrapS = clamp(wrapS, 0, 2);
+ 	g.wrapT = clamp(wrapT, 0, 2);
+-	g.alpha = clamp(alpha, 0, 3);
++	g.alpha = clamp(alpha, 0, 4);
+ 	g.smooth = smooth;
+ 	g.visible = true;
+ 
+@@ -869,7 +869,8 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
+ 			if (g.alpha >= AlphaBlend)
+ 			{
+ 				glState.blend.set(true);
+-				glState.blendMode.set(g.alpha == AlphaAdd ? BlendAddition : BlendNormal);
++				glState.blendMode.set(g.alpha == AlphaAdd ? BlendAddition :
++				                      g.alpha == AlphaSub ? BlendSubstraction : BlendNormal);
+ 				df.DepthMask(GL_FALSE);
+ 			}
+ 			else
+diff --git a/src/display/mesh3d.h b/src/display/mesh3d.h
+index 8836769..2f13e03 100644
+--- a/src/display/mesh3d.h
++++ b/src/display/mesh3d.h
+@@ -21,7 +21,7 @@ public:
+ 	enum { VertexFloats = 9, MaxVertices = 65535 };
+ 
+ 	enum Wrap { WrapClamp = 0, WrapRepeat = 1, WrapMirror = 2 };
+-	enum Alpha { AlphaOpaque = 0, AlphaCutout = 1, AlphaBlend = 2, AlphaAdd = 3 };
++	enum Alpha { AlphaOpaque = 0, AlphaCutout = 1, AlphaBlend = 2, AlphaAdd = 3, AlphaSub = 4 };
+ 
+ 	Mesh3D();
+ 	~Mesh3D();

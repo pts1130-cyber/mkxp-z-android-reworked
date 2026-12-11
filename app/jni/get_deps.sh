@@ -93,6 +93,7 @@ fi
 if [[ ! -d "ruby" ]]; then
   echo "Downloading Ruby..."
   git clone $GIT_ARGS -b mkxp-z-3.1 https://github.com/mkxp-z/ruby ruby
+  git -C ruby apply ../ruby-debug-errinfo.patch || exit 1
 fi
 
 echo "Done!"

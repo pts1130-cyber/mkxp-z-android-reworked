@@ -178,6 +178,14 @@ jobs:
           git apply ../patchrepo/windows-engine/mesh3d-premul.patch
           git diff --stat
 
+      - name: Apply Mesh3D subtract group patch
+        shell: bash
+        run: |
+          cd mkxp-z
+          git apply --check ../patchrepo/windows-engine/mesh3d-sub.patch
+          git apply ../patchrepo/windows-engine/mesh3d-sub.patch
+          git diff --stat
+
       - uses: msys2/setup-msys2@v2
         with:
           msystem: mingw64
@@ -200,6 +208,11 @@ jobs:
           set +e +o pipefail
           echo "gomp: $(gcc --print-file-name=libgomp.a)"
           cd mkxp-z/windows
+          RUBY_SRC=downloads/mingw64/ruby
+          git clone -q --single-branch --branch mkxp-z-3.1.3 --depth 1 https://github.com/mkxp-z/ruby "$RUBY_SRC" || exit 1
+          git -C "$RUBY_SRC" apply --check ../../../../patchrepo/windows-engine/ruby-debug-errinfo.patch || exit 1
+          git -C "$RUBY_SRC" apply ../../../../patchrepo/windows-engine/ruby-debug-errinfo.patch || exit 1
+          git -C "$RUBY_SRC" diff --stat
           make > ../../deps.log 2>&1
           rc=$?
           if [ "$rc" != "0" ]; then

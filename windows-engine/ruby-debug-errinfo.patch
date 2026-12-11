@@ -1,0 +1,16 @@
+diff --git a/eval.c b/eval.c
+index 0de3105..48d3b89 100644
+--- a/eval.c
++++ b/eval.c
+@@ -601,7 +601,10 @@ setup_exception(rb_execution_context_t *ec, int tag, volatile VALUE mesg, VALUE
+ 	    warn_print_str(e);
+ 	}
+ 	EC_POP_TAG();
+-	if (state == TAG_FATAL && ec->errinfo == exception_error) {
++	if (state == TAG_NONE) {
++	    ec->errinfo = mesg;
++	}
++	else if (state == TAG_FATAL && ec->errinfo == exception_error) {
+ 	    ec->errinfo = mesg;
+ 	}
+ 	else if (state) {

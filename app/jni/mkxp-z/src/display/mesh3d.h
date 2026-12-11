@@ -21,7 +21,7 @@ public:
 	enum { VertexFloats = 9, MaxVertices = 65535 };
 
 	enum Wrap { WrapClamp = 0, WrapRepeat = 1, WrapMirror = 2 };
-	enum Alpha { AlphaOpaque = 0, AlphaCutout = 1, AlphaBlend = 2, AlphaAdd = 3 };
+	enum Alpha { AlphaOpaque = 0, AlphaCutout = 1, AlphaBlend = 2, AlphaAdd = 3, AlphaSub = 4 };
 
 	Mesh3D();
 	~Mesh3D();

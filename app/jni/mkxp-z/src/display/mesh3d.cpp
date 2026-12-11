@@ -708,7 +708,7 @@ int Mesh3D::addGroup(Bitmap *texture, int first, int count,
 	g.count -= g.count % 3;
 	g.wrapS = clamp(wrapS, 0, 2);
 	g.wrapT = clamp(wrapT, 0, 2);
-	g.alpha = clamp(alpha, 0, 3);
+	g.alpha = clamp(alpha, 0, 4);
 	g.smooth = smooth;
 	g.visible = true;
 
@@ -869,7 +869,8 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 			if (g.alpha >= AlphaBlend)
 			{
 				glState.blend.set(true);
-				glState.blendMode.set(g.alpha == AlphaAdd ? BlendAddition : BlendNormal);
+				glState.blendMode.set(g.alpha == AlphaAdd ? BlendAddition :
+				                      g.alpha == AlphaSub ? BlendSubstraction : BlendNormal);
 				df.DepthMask(GL_FALSE);
 			}
 			else
