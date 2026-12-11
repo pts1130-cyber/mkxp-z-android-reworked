@@ -11,6 +11,8 @@
 **                          # alpha 0 opaque 1 cutout 2 blend 3 add 4 subtract
 **                          # (subtract: target rgb - rgb * a, target alpha kept)
 **   m.group_visible(i, bool) / m.clear_groups
+**   m.eye_fade = [x, y, z, near, far] or nil   # mesh space; alpha fades in
+**                          # from near to far distance from the eye point
 **   m.render(target_bitmap, mvp[, clear_color, tint, add, keep_depth])
 **                          # mvp: 16 floats column major; clear_color: Color,
 **                          # [r,g,b,a] 0..255 or nil (keep the picture);
@@ -237,6 +239,28 @@ M3_METHOD(mesh3dGroupVisible) {
 }
 M3_METHOD_END
 
+M3_METHOD(mesh3dSetEyeFade) {
+  rb_check_argc(argc, 1);
+
+  Mesh3D *m = getPrivateData<Mesh3D>(self);
+  VALUE v = argv[0];
+
+  if (NIL_P(v)) {
+    GFX_GUARD_EXC(m->setEyeFade(0);)
+    return v;
+  }
+  Check_Type(v, T_ARRAY);
+  if (RARRAY_LEN(v) < 5)
+    rb_raise(rb_eArgError, "eye_fade needs [x, y, z, near, far]");
+  float f[5];
+  for (int i = 0; i < 5; i++)
+    f[i] = (float) NUM2DBL(rb_ary_entry(v, i));
+  GFX_GUARD_EXC(m->setEyeFade(f);)
+
+  return v;
+}
+M3_METHOD_END
+
 M3_METHOD(mesh3dRender) {
   VALUE targetV, mvpV, clearV, tintV, addV, keepV;
   rb_scan_args(argc, argv, "24", &targetV, &mvpV, &clearV, &tintV, &addV, &keepV);
@@ -351,6 +375,7 @@ void mesh3dBindingInit() {
   _rb_define_method(klass, "clear_groups", mesh3dClearGroups);
   _rb_define_method(klass, "group_count", mesh3dGroupCount);
   _rb_define_method(klass, "group_visible", mesh3dGroupVisible);
+  _rb_define_method(klass, "eye_fade=", mesh3dSetEyeFade);
   _rb_define_method(klass, "render", mesh3dRender);
 
   rb_define_class_method(klass, "available?", mesh3dAvailable);

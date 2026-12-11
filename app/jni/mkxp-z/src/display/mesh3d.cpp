@@ -303,6 +303,8 @@ GLint wrapMode(int w)
 
 const char meshVert[] =
 "uniform mat4 mvp;\n"
+"uniform vec4 eyeFade;\n"
+"uniform vec2 fadeRange;\n"
 "attribute vec3 position;\n"
 "attribute vec2 texCoord;\n"
 "attribute vec4 color;\n"
@@ -314,7 +316,8 @@ const char meshVert[] =
 "	p.y = -p.y;\n"
 "	gl_Position = p;\n"
 "	v_uv = texCoord;\n"
-"	v_color = color;\n"
+"	float k = smoothstep(fadeRange.x, fadeRange.y, distance(position, eyeFade.xyz));\n"
+"	v_color = vec4(color.rgb, color.a * mix(1.0, k, eyeFade.w));\n"
 "}\n";
 
 const char meshFrag[] =
@@ -399,9 +402,12 @@ public:
 		u_tint = gl.GetUniformLocation(program, "tint");
 		u_add = gl.GetUniformLocation(program, "addColor");
 		u_tex = gl.GetUniformLocation(program, "texture");
+		u_eyeFade = gl.GetUniformLocation(program, "eyeFade");
+		u_fadeRange = gl.GetUniformLocation(program, "fadeRange");
 	}
 
 	GLint u_mvp, u_texSize, u_wrap, u_useTex, u_smooth, u_hw, u_alpha, u_tint, u_add, u_tex;
+	GLint u_eyeFade, u_fadeRange;
 };
 
 MeshShader *meshShader;
@@ -605,10 +611,13 @@ struct Mesh3DPrivate
 	bool vaoReady;
 	int vertexCount;
 	std::vector<MeshGroup> groups;
+	float eyeFade[5];
+	bool eyeFadeOn;
 
 	Mesh3DPrivate()
 	    : vaoReady(false),
-	      vertexCount(0)
+	      vertexCount(0),
+	      eyeFadeOn(false)
 	{}
 
 	void ensureVAO()
@@ -737,6 +746,15 @@ void Mesh3D::setGroupVisible(int index, bool visible)
 		p->groups[index].visible = visible;
 }
 
+void Mesh3D::setEyeFade(const float *v)
+{
+	guardDisposed();
+
+	p->eyeFadeOn = v && v[4] > v[3];
+	if (p->eyeFadeOn)
+		memcpy(p->eyeFade, v, sizeof(p->eyeFade));
+}
+
 void Mesh3D::render(Bitmap *target, const float *mvp,
                     const float *clearColor, const float *tint, const float *add,
                     bool keepDepth)
@@ -821,6 +839,16 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 	gl.Uniform1i(shader->u_tex, 0);
 	gl.Uniform4f(shader->u_tint, tint[0], tint[1], tint[2], tint[3]);
 	gl.Uniform3f(shader->u_add, add[0], add[1], add[2]);
+	if (p->eyeFadeOn)
+	{
+		gl.Uniform4f(shader->u_eyeFade, p->eyeFade[0], p->eyeFade[1], p->eyeFade[2], 1.0f);
+		gl.Uniform2f(shader->u_fadeRange, p->eyeFade[3], p->eyeFade[4]);
+	}
+	else
+	{
+		gl.Uniform4f(shader->u_eyeFade, 0, 0, 0, 0);
+		gl.Uniform2f(shader->u_fadeRange, 0, 1);
+	}
 
 	gl.ActiveTexture(GL_TEXTURE0);
 

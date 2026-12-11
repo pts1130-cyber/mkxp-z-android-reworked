@@ -1,0 +1,148 @@
+diff --git a/binding/mesh3d-binding.cpp b/binding/mesh3d-binding.cpp
+index ade6a7b1..e6dfbcee 100644
+--- a/binding/mesh3d-binding.cpp
++++ b/binding/mesh3d-binding.cpp
+@@ -11,6 +11,8 @@
+ **                          # alpha 0 opaque 1 cutout 2 blend 3 add 4 subtract
+ **                          # (subtract: target rgb - rgb * a, target alpha kept)
+ **   m.group_visible(i, bool) / m.clear_groups
++**   m.eye_fade = [x, y, z, near, far] or nil   # mesh space; alpha fades in
++**                          # from near to far distance from the eye point
+ **   m.render(target_bitmap, mvp[, clear_color, tint, add, keep_depth])
+ **                          # mvp: 16 floats column major; clear_color: Color,
+ **                          # [r,g,b,a] 0..255 or nil (keep the picture);
+@@ -237,6 +239,28 @@ M3_METHOD(mesh3dGroupVisible) {
+ }
+ M3_METHOD_END
+ 
++M3_METHOD(mesh3dSetEyeFade) {
++  rb_check_argc(argc, 1);
++
++  Mesh3D *m = getPrivateData<Mesh3D>(self);
++  VALUE v = argv[0];
++
++  if (NIL_P(v)) {
++    GFX_GUARD_EXC(m->setEyeFade(0);)
++    return v;
++  }
++  Check_Type(v, T_ARRAY);
++  if (RARRAY_LEN(v) < 5)
++    rb_raise(rb_eArgError, "eye_fade needs [x, y, z, near, far]");
++  float f[5];
++  for (int i = 0; i < 5; i++)
++    f[i] = (float) NUM2DBL(rb_ary_entry(v, i));
++  GFX_GUARD_EXC(m->setEyeFade(f);)
++
++  return v;
++}
++M3_METHOD_END
++
+ M3_METHOD(mesh3dRender) {
+   VALUE targetV, mvpV, clearV, tintV, addV, keepV;
+   rb_scan_args(argc, argv, "24", &targetV, &mvpV, &clearV, &tintV, &addV, &keepV);
+@@ -351,6 +375,7 @@ void mesh3dBindingInit() {
+   _rb_define_method(klass, "clear_groups", mesh3dClearGroups);
+   _rb_define_method(klass, "group_count", mesh3dGroupCount);
+   _rb_define_method(klass, "group_visible", mesh3dGroupVisible);
++  _rb_define_method(klass, "eye_fade=", mesh3dSetEyeFade);
+   _rb_define_method(klass, "render", mesh3dRender);
+ 
+   rb_define_class_method(klass, "available?", mesh3dAvailable);
+diff --git a/src/display/mesh3d.cpp b/src/display/mesh3d.cpp
+index aa01933f..d3809057 100644
+--- a/src/display/mesh3d.cpp
++++ b/src/display/mesh3d.cpp
+@@ -303,6 +303,8 @@ GLint wrapMode(int w)
+ 
+ const char meshVert[] =
+ "uniform mat4 mvp;\n"
++"uniform vec4 eyeFade;\n"
++"uniform vec2 fadeRange;\n"
+ "attribute vec3 position;\n"
+ "attribute vec2 texCoord;\n"
+ "attribute vec4 color;\n"
+@@ -314,7 +316,8 @@ const char meshVert[] =
+ "	p.y = -p.y;\n"
+ "	gl_Position = p;\n"
+ "	v_uv = texCoord;\n"
+-"	v_color = color;\n"
++"	float k = smoothstep(fadeRange.x, fadeRange.y, distance(position, eyeFade.xyz));\n"
++"	v_color = vec4(color.rgb, color.a * mix(1.0, k, eyeFade.w));\n"
+ "}\n";
+ 
+ const char meshFrag[] =
+@@ -399,9 +402,12 @@ public:
+ 		u_tint = gl.GetUniformLocation(program, "tint");
+ 		u_add = gl.GetUniformLocation(program, "addColor");
+ 		u_tex = gl.GetUniformLocation(program, "texture");
++		u_eyeFade = gl.GetUniformLocation(program, "eyeFade");
++		u_fadeRange = gl.GetUniformLocation(program, "fadeRange");
+ 	}
+ 
+ 	GLint u_mvp, u_texSize, u_wrap, u_useTex, u_smooth, u_hw, u_alpha, u_tint, u_add, u_tex;
++	GLint u_eyeFade, u_fadeRange;
+ };
+ 
+ MeshShader *meshShader;
+@@ -605,10 +611,13 @@ struct Mesh3DPrivate
+ 	bool vaoReady;
+ 	int vertexCount;
+ 	std::vector<MeshGroup> groups;
++	float eyeFade[5];
++	bool eyeFadeOn;
+ 
+ 	Mesh3DPrivate()
+ 	    : vaoReady(false),
+-	      vertexCount(0)
++	      vertexCount(0),
++	      eyeFadeOn(false)
+ 	{}
+ 
+ 	void ensureVAO()
+@@ -737,6 +746,15 @@ void Mesh3D::setGroupVisible(int index, bool visible)
+ 		p->groups[index].visible = visible;
+ }
+ 
++void Mesh3D::setEyeFade(const float *v)
++{
++	guardDisposed();
++
++	p->eyeFadeOn = v && v[4] > v[3];
++	if (p->eyeFadeOn)
++		memcpy(p->eyeFade, v, sizeof(p->eyeFade));
++}
++
+ void Mesh3D::render(Bitmap *target, const float *mvp,
+                     const float *clearColor, const float *tint, const float *add,
+                     bool keepDepth)
+@@ -821,6 +839,16 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
+ 	gl.Uniform1i(shader->u_tex, 0);
+ 	gl.Uniform4f(shader->u_tint, tint[0], tint[1], tint[2], tint[3]);
+ 	gl.Uniform3f(shader->u_add, add[0], add[1], add[2]);
++	if (p->eyeFadeOn)
++	{
++		gl.Uniform4f(shader->u_eyeFade, p->eyeFade[0], p->eyeFade[1], p->eyeFade[2], 1.0f);
++		gl.Uniform2f(shader->u_fadeRange, p->eyeFade[3], p->eyeFade[4]);
++	}
++	else
++	{
++		gl.Uniform4f(shader->u_eyeFade, 0, 0, 0, 0);
++		gl.Uniform2f(shader->u_fadeRange, 0, 1);
++	}
+ 
+ 	gl.ActiveTexture(GL_TEXTURE0);
+ 
+diff --git a/src/display/mesh3d.h b/src/display/mesh3d.h
+index dc7be12e..62651775 100644
+--- a/src/display/mesh3d.h
++++ b/src/display/mesh3d.h
+@@ -34,6 +34,9 @@ public:
+ 	void clearGroups();
+ 	int getGroupCount() const;
+ 	void setGroupVisible(int index, bool visible);
++	/* Vertex alpha times smoothstep(near, far, distance to eye), mesh space:
++	 * eye x y z, near, far; null turns it off */
++	void setEyeFade(const float *v);
+ 
+ 	/* mvp: 16 floats, column major, GL clip space (y up).
+ 	 * tint multiplies rgba, add is added to rgb after the tint. */

@@ -34,6 +34,9 @@ public:
 	void clearGroups();
 	int getGroupCount() const;
 	void setGroupVisible(int index, bool visible);
+	/* Vertex alpha times smoothstep(near, far, distance to eye), mesh space:
+	 * eye x y z, near, far; null turns it off */
+	void setEyeFade(const float *v);
 
 	/* mvp: 16 floats, column major, GL clip space (y up).
 	 * tint multiplies rgba, add is added to rgb after the tint. */
