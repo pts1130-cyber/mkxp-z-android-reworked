@@ -234,6 +234,14 @@ RB_METHOD(graphicsSnapToBitmap)
     return obj;
 }
 
+/* Pixels drawn per screen unit, 1.0 unless mkxp.json raises it */
+RB_METHOD(graphicsRenderScale)
+{
+    RB_UNUSED_PARAM;
+
+    return rb_float_new(shState->graphics().renderScale());
+}
+
 RB_METHOD(graphicsResizeScreen)
 {
     RB_UNUSED_PARAM;
@@ -394,6 +402,7 @@ void graphicsBindingInit()
     _rb_define_module_function(module, "fadeout", graphicsFadeout);
     _rb_define_module_function(module, "fadein", graphicsFadein);
     _rb_define_module_function(module, "snap_to_bitmap", graphicsSnapToBitmap);
+    _rb_define_module_function(module, "render_scale", graphicsRenderScale);
     _rb_define_module_function(module, "resize_screen", graphicsResizeScreen);
     _rb_define_module_function(module, "resize_window", graphicsResizeWindow);
     _rb_define_module_function(module, "center", graphicsCenter);

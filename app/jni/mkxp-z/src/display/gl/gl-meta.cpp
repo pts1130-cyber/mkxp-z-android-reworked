@@ -25,6 +25,13 @@
 #include "glstate.h"
 #include "quad.h"
 
+namespace FBO
+{
+	ID bound;
+	ID screen[2];
+	float screenScale = 1.f;
+}
+
 namespace GLMeta
 {
 
@@ -138,6 +145,7 @@ static void _blitBegin(FBO::ID fbo, const Vec2i &size)
 	if (HAVE_NATIVE_BLIT)
 	{
 		gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo.gl);
+		FBO::bound = fbo;
 	}
 	else
 	{

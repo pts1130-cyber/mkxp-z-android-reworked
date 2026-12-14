@@ -285,6 +285,11 @@ struct BitmapPrivate
     /* Sprite draws sample this bitmap with linear filtering */
     bool smooth;
 
+    /* Copy with more pixels that 3D is drawn into and sprites show. twinNew: it
+     * holds something this picture does not; twinOld: the other way round */
+    TEXFBO twin;
+    bool twinNew, twinOld;
+
     /* ARC: 'surface' (decoded file pixels or a read-back) is kept in RAM, bounded
      * by ARC_KEEP_MAX_BYTES across all bitmaps, so raw_data/get_pixel on a fresh
      * picture is a memcpy instead of a GPU read-back */
@@ -300,6 +305,8 @@ struct BitmapPrivate
     spStreak(0),
     lscale(1),
     smooth(false),
+    twinNew(false),
+    twinOld(false),
     kept(false)
     {
         format = SDL_AllocFormat(SDL_PIXELFORMAT_ABGR8888);
@@ -342,9 +349,103 @@ struct BitmapPrivate
         pixman_region_fini(&tainted);
     }
     
-    /* ARC: upload the pixels written by batched setPixel calls */
-    void flushPending()
+    /* Whole-picture copy. May be called while another blit or shader is set up,
+     * so everything touched is put back */
+    static void twinBlit(const TEXFBO &src, const TEXFBO &dst, bool linear)
     {
+        static Quad *quad = 0;
+        GLint fbo = 0, read = 0, program = 0;
+
+        ::gl.GetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
+        glState.scissorTest.pushSet(false);
+
+        if (::gl.BlitFramebuffer)
+        {
+            ::gl.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+            ::gl.BindFramebuffer(GL_READ_FRAMEBUFFER, src.fbo.gl);
+            ::gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, dst.fbo.gl);
+            ::gl.BlitFramebuffer(0, 0, src.width, src.height, 0, 0, dst.width, dst.height,
+                                 GL_COLOR_BUFFER_BIT, linear ? GL_LINEAR : GL_NEAREST);
+            ::gl.BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint) read);
+            ::gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint) fbo);
+        }
+        else
+        {
+            if (!quad)
+                quad = new Quad;
+
+            ::gl.GetIntegerv(GL_CURRENT_PROGRAM, &program);
+            FBO::bind(dst.fbo);
+            glState.viewport.pushSet(IntRect(0, 0, dst.width, dst.height));
+            glState.blend.pushSet(false);
+
+            SimpleShader &shader = shState->shaders().simple;
+            shader.bind();
+            shader.applyViewportProj();
+            shader.setTranslation(Vec2i());
+            shader.setTexSize(Vec2i(src.width, src.height));
+            TEX::bind(src.tex);
+            if (linear)
+                TEX::setSmooth(true);
+            quad->setTexPosRect(IntRect(0, 0, src.width, src.height),
+                                IntRect(0, 0, dst.width, dst.height));
+            quad->draw();
+            if (linear)
+                TEX::setSmooth(false);
+
+            glState.blend.pop();
+            glState.viewport.pop();
+            FBO::bind(FBO::ID((GLuint) fbo));
+            shader.applyViewportProj();
+            ::gl.UseProgram((GLuint) program);
+        }
+
+        glState.scissorTest.pop();
+    }
+
+    bool twinLive() const
+    {
+        return twin.tex != TEX::ID(0) && !animation.enabled;
+    }
+
+    /* Bring the 3D drawn into the copy back before this picture is used */
+    void pullTwin()
+    {
+        if (!twinNew)
+            return;
+        twinNew = false;
+        if (twinLive())
+            twinBlit(twin, gl, true);
+    }
+
+    void fillTwin()
+    {
+        if (!twinOld)
+            return;
+        twinOld = false;
+        if (twinLive())
+            twinBlit(gl, twin, false);
+    }
+
+    void dropTwin()
+    {
+        if (twin.tex != TEX::ID(0))
+            TEXFBO::fini(twin);
+        twin = TEXFBO();
+        twinNew = twinOld = false;
+    }
+
+    TEXFBO &shown()
+    {
+        return (twinLive() && !twinOld) ? twin :
+               animation.enabled ? animation.currentFrame() : gl;
+    }
+
+    /* ARC: upload the pixels written by batched setPixel calls */
+    void flushPending(bool pull = true)
+    {
+        if (pull)
+            pullTwin();
         spStreak = 0;
         
         if (!pendDirty)
@@ -391,6 +492,8 @@ struct BitmapPrivate
     
     void prepare()
     {
+        fillTwin();
+
         if (!animation.enabled || !animation.playing) return;
         
         animation.updateTimer();
@@ -445,7 +548,7 @@ struct BitmapPrivate
     
     void bindTexture(ShaderBase &shader)
     {
-        flushPending();
+        flushPending(false);
         
         if (animation.enabled) {
             TEXFBO cframe = animation.currentFrame();
@@ -453,7 +556,7 @@ struct BitmapPrivate
             shader.setTexSize(Vec2i(cframe.width, cframe.height));
             return;
         }
-        TEX::bind(gl.tex);
+        TEX::bind(shown().tex);
         shader.setTexSize(Vec2i(gl.width * lscale, gl.height * lscale));
     }
     
@@ -488,6 +591,7 @@ struct BitmapPrivate
         
         glState.scissorTest.pushSet(true);
         glState.scissorBox.pushSet(normalizedRect(rect));
+        glState.scissorBox.refresh();
         glState.clearColor.pushSet(color);
         
         FBO::clear();
@@ -510,7 +614,10 @@ struct BitmapPrivate
     void onModified(bool freeSurface = true)
     {
         if (freeSurface)
-            flushPending();   /* safety net: never lose batched pixels */
+            flushPending(false);   /* safety net: never lose batched pixels */
+        
+        if (twin.tex != TEX::ID(0) && !twinNew)
+            twinOld = true;
         
         if (surface && freeSurface)
         {
@@ -1957,7 +2064,7 @@ void Bitmap::restoreTexFilter()
         TEX::setSmooth(false);
         return;
     }
-    TEX::bind(p->gl.tex);
+    TEX::bind(p->shown().tex);
     TEX::setSmooth(p->lscale > 1);
 }
 
@@ -2407,6 +2514,7 @@ void Bitmap::clear()
     GUARD_SCALED;
     GUARD_ANIMATED;
     
+    p->twinNew = false;   /* nothing to keep */
     p->bindFBO();
     
     glState.clearColor.pushSet(Vec4());
@@ -2440,6 +2548,7 @@ Color Bitmap::getPixel(int x, int y) const
     
     if (!p->surface)
     {
+        p->pullTwin();
         p->allocSurface();
 
         FBO::bind(p->gl.fbo);
@@ -3415,12 +3524,63 @@ void Bitmap::gpuDrawn()
     p->onModified();
 }
 
+TEXFBO &Bitmap::shownGLTypes() const
+{
+    p->flushPending(false);
+    return p->shown();
+}
+
+bool Bitmap::hasTwin() const
+{
+    return p->twinLive();
+}
+
+void Bitmap::twinDrawn()
+{
+    guardDisposed();
+    p->twinNew = p->twinLive();
+    p->twinOld = false;
+    p->onModified();
+}
+
+TEXFBO &Bitmap::renderTwin(float scale)
+{
+    guardDisposed();
+
+    const int w = (int) lround(p->gl.width * scale);
+    const int h = (int) lround(p->gl.height * scale);
+
+    if (scale <= 1.f || p->animation.enabled || p->megaSurface ||
+        p->lscale > 1 || w > maxSize() || h > maxSize())
+    {
+        p->pullTwin();
+        p->dropTwin();
+        return p->getGLTypes();
+    }
+
+    if (p->twin.tex == TEX::ID(0) || p->twin.width != w || p->twin.height != h)
+    {
+        p->flushPending();
+        p->dropTwin();
+        TEXFBO::init(p->twin);
+        TEXFBO::allocEmpty(p->twin, w, h);
+        TEXFBO::linkFBO(p->twin);
+        p->twinOld = true;
+    }
+
+    p->flushPending(false);
+    p->fillTwin();
+    return p->twin;
+}
+
 int Bitmap::maxSize(){
     return glState.caps.maxTexSize;
 }
 
 void Bitmap::releaseResources()
 {
+    p->dropTwin();
+
     if (p->megaSurface)
         SDL_FreeSurface(p->megaSurface);
     else if (p->animation.enabled) {

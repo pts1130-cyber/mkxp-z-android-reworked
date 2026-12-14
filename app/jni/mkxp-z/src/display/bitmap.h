@@ -180,6 +180,15 @@ public:
 	/* ARC: something outside Bitmap drew into getGLTypes().fbo */
 	void gpuDrawn();
 
+	/* Texture the GPU draws 3D into: this picture's own, or a copy with scale
+	 * times the pixels that sprites then show instead. Call twinDrawn after. */
+	TEXFBO &renderTwin(float scale);
+	void twinDrawn();
+	bool hasTwin() const;
+
+	/* Texture to show: the copy's if there is one. Never draws. */
+	TEXFBO &shownGLTypes() const;
+
 	sigslot::signal<> modified;
 
 	static int maxSize();

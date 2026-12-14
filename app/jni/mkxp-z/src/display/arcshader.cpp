@@ -380,7 +380,7 @@ struct ARCShaderPrivate
 				continue;
 			}
 
-			TEX::ID id = nullOrDisposed(t.bitmap) ? TEX::ID(0) : t.bitmap->getGLTypes().tex;
+			TEX::ID id = nullOrDisposed(t.bitmap) ? TEX::ID(0) : t.bitmap->shownGLTypes().tex;
 
 			gl.ActiveTexture(GL_TEXTURE0 + unit);
 			TEX::bind(id);
@@ -529,7 +529,10 @@ void ARCShader::postProcess(ARCShader *const *passes, int count,
 	if (n == 0)
 		return;
 
-	SDL_Rect a = { rect.x, rect.y, rect.w, rect.h };
+	/* rect is in screen units, the target may hold several pixels per unit */
+	const float ts = FBO::targetScale();
+	SDL_Rect a = { (int) lround(rect.x * ts), (int) lround(rect.y * ts),
+	               (int) lround(rect.w * ts), (int) lround(rect.h * ts) };
 	SDL_Rect b = { screen.x, screen.y, screen.w, screen.h };
 	SDL_Rect c;
 	if (!SDL_IntersectRect(&a, &b, &c))
@@ -557,7 +560,7 @@ void ARCShader::postProcess(ARCShader *const *passes, int count,
 
 	const IntRect sceneRegion(0, 0, r.w, r.h);
 	const Vec4 sceneRect = regionRect(sceneRegion, post.sceneSize);
-	const Vec2 sceneTexel(1.f / post.sceneSize.x, 1.f / post.sceneSize.y);
+	const Vec2 sceneTexel(ts / post.sceneSize.x, ts / post.sceneSize.y);
 
 	TEX::ID inTex = post.scene;
 	Vec2i inAlloc = post.sceneSize;
@@ -609,16 +612,18 @@ void ARCShader::postProcess(ARCShader *const *passes, int count,
 		shader.applyViewportProj();
 		shader.setTexSize(inAlloc);
 
-		const float sx = (float) r.w / (outPos.w * post.sceneSize.x);
-		const float sy = (float) r.h / (outPos.h * post.sceneSize.y);
+		const float os = last ? ts : 1.f;
+		const FloatRect outUnit(outPos.x / os, outPos.y / os, outPos.w / os, outPos.h / os);
+		const float sx = (float) r.w / (outUnit.w * post.sceneSize.x);
+		const float sy = (float) r.h / (outUnit.h * post.sceneSize.y);
 		const Vec4 inRect = regionRect(inRegion, inAlloc);
 
-		gl.Uniform2f(pr.engine[U_Texel], 1.f / inAlloc.x, 1.f / inAlloc.y);
-		gl.Uniform2f(pr.engine[U_Size], (float) outPos.w, (float) outPos.h);
+		gl.Uniform2f(pr.engine[U_Texel], ts / inAlloc.x, ts / inAlloc.y);
+		gl.Uniform2f(pr.engine[U_Size], outPos.w / ts, outPos.h / ts);
 		gl.Uniform4f(pr.engine[U_Rect], inRect.x, inRect.y, inRect.z, inRect.w);
 		gl.Uniform2f(pr.engine[U_SceneTexel], sceneTexel.x, sceneTexel.y);
 		gl.Uniform4f(pr.engine[U_SceneRect], sceneRect.x, sceneRect.y, sceneRect.z, sceneRect.w);
-		gl.Uniform4f(pr.engine[U_SceneXform], sx, sy, -outPos.x * sx, -outPos.y * sy);
+		gl.Uniform4f(pr.engine[U_SceneXform], sx, sy, -outUnit.x * sx, -outUnit.y * sy);
 
 		gl.ActiveTexture(GL_TEXTURE1);
 		TEX::bind(post.scene);
@@ -629,7 +634,7 @@ void ARCShader::postProcess(ARCShader *const *passes, int count,
 
 		TEX::bind(inTex);
 
-		post.quad->setTexPosRect(FloatRect(inRegion), FloatRect(outPos));
+		post.quad->setTexPosRect(FloatRect(inRegion), outUnit);
 		post.quad->draw();
 
 		if (!last)

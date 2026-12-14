@@ -450,7 +450,7 @@ struct SpritePrivate
         glState.blend.pop();
         glState.scissorTest.pop();
         glState.viewport.pop();
-        gl.BindFramebuffer(GL_FRAMEBUFFER, (GLuint) prev);
+        FBO::bind(FBO::ID((GLuint) prev));
     }
     
     /* Second pass: the dot target k times larger, nearest, with the
@@ -1052,7 +1052,8 @@ static bool grabMaterialBackdrop(Vec2 &sizeInv)
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint) cur);
     }
     gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vp.x, vp.y, vp.w, vp.h);
-    sizeInv = Vec2(1.f / vp.w, 1.f / vp.h);
+    const float ts = FBO::targetScale();
+    sizeInv = Vec2(ts / vp.w, ts / vp.h);
     return true;
 }
 
@@ -1091,7 +1092,8 @@ void Sprite::draw()
     if (dot)
     {
         const IntRect &vp = glState.viewport.get();
-        MeshDot::screenMatrix(screenMat, vp.w, vp.h, spriteMat, p->meshSrc.w, p->mirrored);
+        const float ts = FBO::targetScale();
+        MeshDot::screenMatrix(screenMat, (int) lround(vp.w / ts), (int) lround(vp.h / ts), spriteMat, p->meshSrc.w, p->mirrored);
         screenFbo = p->beginDot();
         spriteMat = p->dotMat;
         opacity = 1.f;
@@ -1127,7 +1129,7 @@ void Sprite::draw()
         shader.setBushOpacity(p->bushOpacity.norm);
 
         if (p->pattern && !p->pattern->isDisposed() && p->patternOpacity > 0) {
-            shader.setPattern(p->pattern->getGLTypes().tex, Vec2(p->pattern->width(), p->pattern->height()));
+            shader.setPattern(p->pattern->shownGLTypes().tex, Vec2(p->pattern->width(), p->pattern->height()));
             shader.setPatternBlendType(p->patternBlendType);
             shader.setPatternTile(p->patternTile);
             shader.setPatternZoom(p->patternZoom);
@@ -1155,7 +1157,7 @@ void Sprite::draw()
 
         if (!nullOrDisposed(p->materialMap)) {
             Bitmap *m = p->materialMap;
-            const TEXFBO &mt = m->getGLTypes();
+            const TEXFBO &mt = m->shownGLTypes();
             const Rect &r = *p->materialRect;
             const float mw = (float) m->width();
             const float mh = (float) m->height();
@@ -1169,9 +1171,9 @@ void Sprite::draw()
         }
 
         bool env = !nullOrDisposed(p->materialEnv);
-        shader.setEnv(env ? p->materialEnv->getGLTypes().tex : TEX::ID(0), env);
+        shader.setEnv(env ? p->materialEnv->shownGLTypes().tex : TEX::ID(0), env);
         bool ramp = !nullOrDisposed(p->materialRamp);
-        shader.setRamp(ramp ? p->materialRamp->getGLTypes().tex : TEX::ID(0), ramp);
+        shader.setRamp(ramp ? p->materialRamp->shownGLTypes().tex : TEX::ID(0), ramp);
         shader.setBack(materialBackTex, backInv, back);
         shader.setScreenMat((dot && back) ? screenMat : 0);
 
@@ -1195,7 +1197,7 @@ void Sprite::draw()
         shader.setBushOpacity(p->bushOpacity.norm);
         
         if (p->pattern && p->patternOpacity > 0) {
-            shader.setPattern(p->pattern->getGLTypes().tex, Vec2(p->pattern->width(), p->pattern->height()));
+            shader.setPattern(p->pattern->shownGLTypes().tex, Vec2(p->pattern->width(), p->pattern->height()));
             shader.setPatternBlendType(p->patternBlendType);
             shader.setPatternTile(p->patternTile);
             shader.setPatternZoom(p->patternZoom);

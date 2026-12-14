@@ -43,6 +43,9 @@ struct Config {
     bool fullscreen;
     bool fixedAspectRatio;
     bool smoothScaling;
+    bool enableHires;
+    double framebufferScalingFactor;
+    bool hiresSmoothing;
     bool vsync;
     
     int defScreenW;

@@ -17,6 +17,7 @@
 
 #include "sharedstate.h"
 #include "bitmap.h"
+#include "graphics.h"
 #include "etc-internal.h"
 #include "exception.h"
 #include "debugwriter.h"
@@ -770,7 +771,7 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 	if (!shader)
 		return;
 
-	TEXFBO &dst = target->getGLTypes();
+	TEXFBO &dst = target->renderTwin(shState->graphics().renderScale());
 	const int w = dst.width;
 	const int h = dst.height;
 
@@ -783,7 +784,7 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 	{
 		const MeshGroup &g = p->groups[i];
 		if (g.visible && g.count > 0 && g.alpha != AlphaCutout &&
-		    g.texture && !g.texture->isDisposed() && g.texture != target)
+		    g.texture && !g.texture->isDisposed() && g.texture != target && !g.texture->hasTwin())
 			mip[i] = prepareMip(g.texture);
 	}
 
@@ -882,7 +883,7 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 			}
 			else if (hasTex)
 			{
-				TEXFBO &src = g.texture->getGLTypes();
+				TEXFBO &src = g.texture->shownGLTypes();
 				TEX::bind(src.tex);
 				gl.Uniform2f(shader->u_texSize, (float) src.width, (float) src.height);
 			}
@@ -927,7 +928,10 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 	glState.scissorTest.pop();
 	glState.viewport.pop();
 
-	target->gpuDrawn();
+	if (target->hasTwin())
+		target->twinDrawn();
+	else
+		target->gpuDrawn();
 }
 
 bool Mesh3D::available()

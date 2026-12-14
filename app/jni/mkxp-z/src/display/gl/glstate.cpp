@@ -23,9 +23,11 @@
 #include "config.h"
 #include "etc.h"
 #include "gl-fun.h"
+#include "gl-util.h"
 #include "shader.h"
 
 #include <SDL_rect.h>
+#include <cmath>
 
 static void applyBool(GLenum state, bool mode) {
   mode ? gl.Enable(state) : gl.Disable(state);
@@ -36,7 +38,13 @@ void GLClearColor::apply(const Vec4 &value) {
 }
 
 void GLScissorBox::apply(const IntRect &value) {
-  gl.Scissor(value.x, value.y, value.w, value.h);
+  const float s = FBO::targetScale();
+
+  if (s > 1.f)
+    gl.Scissor((int)lround(value.x * s), (int)lround(value.y * s),
+               (int)lround(value.w * s), (int)lround(value.h * s));
+  else
+    gl.Scissor(value.x, value.y, value.w, value.h);
 }
 
 void GLScissorBox::setIntersect(const IntRect &value) {

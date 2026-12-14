@@ -122,9 +122,22 @@ namespace FBO
 		gl.DeleteFramebuffers(1, &id.gl);
 	}
 
+	/* Framebuffer drawn into, the two the screen is composed in, and how many
+	 * pixels those hold per screen unit */
+	extern ID bound;
+	extern ID screen[2];
+	extern float screenScale;
+
 	static inline void bind(ID id)
 	{
 		gl.BindFramebuffer(GL_FRAMEBUFFER, id.gl);
+		bound = id;
+	}
+
+	/* Pixels per unit of what is being drawn into: 1 except for the screen */
+	static inline float targetScale()
+	{
+		return (screenScale > 1.f && (bound == screen[0] || bound == screen[1])) ? screenScale : 1.f;
 	}
 
 	static inline void unbind()

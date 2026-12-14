@@ -58,6 +58,8 @@ public:
 
 	int width() const;
 	int height() const;
+	/* Pixels drawn per screen unit (framebufferScalingFactor, 1 when off) */
+	float renderScale() const;
 	void resizeScreen(int width, int height);
     void resizeWindow(int width, int height, bool center=false);
 	void drawMovieFrame(const THEORAPLAY_VideoFrame* video, Bitmap *videoBitmap);

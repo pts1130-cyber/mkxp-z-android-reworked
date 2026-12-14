@@ -134,6 +134,9 @@ void Config::read(int argc, char *argv[]) {
         {"fullscreen", false},
         {"fixedAspectRatio", true},
         {"smoothScaling", false},
+        {"enableHires", false},
+        {"framebufferScalingFactor", 1.},
+        {"hiresSmoothing", true},
         {"vsync", false},
         {"defScreenW", 0},
         {"defScreenH", 0},
@@ -254,6 +257,9 @@ try { exp } catch (...) {}
     SET_OPT(fullscreen, boolean);
     SET_OPT(fixedAspectRatio, boolean);
     SET_OPT(smoothScaling, boolean);
+    SET_OPT(enableHires, boolean);
+    SET_OPT(framebufferScalingFactor, number);
+    SET_OPT(hiresSmoothing, boolean);
     SET_OPT(winResizable, boolean);
     SET_OPT(vsync, boolean);
     SET_STRINGOPT(windowTitle, windowTitle);
@@ -298,6 +304,21 @@ try { exp } catch (...) {}
     
     rgssVersion = clamp(rgssVersion, 0, 3);
     SE.sourceCount = clamp(SE.sourceCount, 1, 64);
+
+    /* Factor below 1: pick it from the display. The short side is used so that
+     * rotating the device does not change the answer. */
+    if (enableHires && framebufferScalingFactor < 1.) {
+        framebufferScalingFactor = 1.;
+        SDL_DisplayMode dm;
+        if (defScreenW > 0 && defScreenH > 0 && SDL_GetDesktopDisplayMode(0, &dm) == 0) {
+            const double longSide = std::max(dm.w, dm.h), shortSide = std::min(dm.w, dm.h);
+            const double fit = std::min(longSide / defScreenW, shortSide / defScreenH);
+            framebufferScalingFactor = clamp((int) floor(fit + .15), 1, 3);
+        }
+    }
+    framebufferScalingFactor = enableHires ? std::min(framebufferScalingFactor, 4.) : 1.;
+    if (framebufferScalingFactor > 1. && hiresSmoothing)
+        smoothScaling = true;
     
     // Determine whether to open a console window on... Windows
     winConsole = getEnvironmentBool("MKXPZ_WINDOWS_CONSOLE", editor.debug);

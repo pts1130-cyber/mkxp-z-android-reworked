@@ -370,7 +370,12 @@ void ShaderBase::init()
 void ShaderBase::applyViewportProj()
 {
 	const IntRect &vp = glState.viewport.get();
-	projMat.set(Vec2i(vp.w, vp.h));
+	const float s = FBO::targetScale();
+
+	if (s > 1.f)
+		projMat.set(Vec2i((int) lround(vp.w / s), (int) lround(vp.h / s)));
+	else
+		projMat.set(Vec2i(vp.w, vp.h));
 }
 
 void ShaderBase::setTexSize(const Vec2i &value)

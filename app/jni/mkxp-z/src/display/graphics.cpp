@@ -444,6 +444,7 @@ struct PingPong {
             TEXFBO::init(rt[i]);
             TEXFBO::allocEmpty(rt[i], screenW, screenH);
             TEXFBO::linkFBO(rt[i]);
+            FBO::screen[i] = rt[i].fbo;
             gl.ClearColor(0, 0, 0, 1);
             FBO::clear();
         }
@@ -508,6 +509,8 @@ public:
         pp.startRender();
         
         glState.viewport.set(IntRect(0, 0, w, h));
+        /* same box, but the screen may hold more pixels than the last target */
+        glState.scissorBox.refresh();
         
         FBO::clear();
         
@@ -540,7 +543,10 @@ public:
         if (toneGrayEffect) {
             pp.swapRender();
             
-            if (!viewpRect.encloses(screenRect)) {
+            const float ts = FBO::targetScale();
+            const IntRect unitRect(0, 0, (int) lround(screenRect.w / ts), (int) lround(screenRect.h / ts));
+            
+            if (!viewpRect.encloses(unitRect)) {
                 /* Scissor test _does_ affect FBO blit operations,
                  * and since we're inside the draw cycle, it will
                  * be turned on, so turn it off temporarily */
@@ -558,7 +564,8 @@ public:
             shader.bind();
             shader.setGray(t.w);
             shader.applyViewportProj();
-            shader.setTexSize(screenRect.size());
+            /* the quad spans the whole target in pixels, positions are in units */
+            shader.setTexSize(unitRect.size());
             
             TEX::bind(pp.backBuffer().tex);
             
@@ -1165,6 +1172,10 @@ struct GraphicsPrivate {
     /* Screen resolution, ie. the resolution at which
      * RGSS renders at (settable with Graphics.resize_screen).
      * Can only be changed from within RGSS */
+    Vec2i scResLores;
+    
+    /* The same in drawn pixels (render scale times as many) */
+    float scale;
     Vec2i scRes;
     
     /* Screen size, to which the rendered frames are scaled up.
@@ -1222,7 +1233,9 @@ struct GraphicsPrivate {
     IntruList<Disposable> dispList;
     
     GraphicsPrivate(RGSSThreadData *rtData)
-    : scRes(DEF_SCREEN_W, DEF_SCREEN_H), scSize(scRes),
+    : scResLores(DEF_SCREEN_W, DEF_SCREEN_H),
+    scale(FBO::screenScale = (float) rtData->config.framebufferScalingFactor),
+    scRes((int) lround(scale * scResLores.x), (int) lround(scale * scResLores.y)), scSize(scRes),
     winSize(rtData->config.defScreenW, rtData->config.defScreenH),
     screen(scRes.x, scRes.y), threadData(rtData),
     glCtx(SDL_GL_GetCurrentContext()), multithreadedMode(true),
@@ -1262,8 +1275,8 @@ struct GraphicsPrivate {
     
     void updateScreenResoRatio(RGSSThreadData *rtData) {
         Vec2 &ratio = rtData->sizeResoRatio;
-        ratio.x = (float)scRes.x / scSize.x * backingScaleFactor;
-        ratio.y = (float)scRes.y / scSize.y * backingScaleFactor;
+        ratio.x = (float)scResLores.x / scSize.x * backingScaleFactor;
+        ratio.y = (float)scResLores.y / scSize.y * backingScaleFactor;
         
         rtData->screenOffset = scOffset / backingScaleFactor;
         /* 마우스·터치 좌표는 위에서부터이므로 y 는 위쪽 여백으로 (가운데 정렬일 땐 값이 같음) */
@@ -1769,14 +1782,14 @@ void Graphics::transition(int duration, const char *filename, int vague) {
         shader.setCurrentScene(currentScene.tex);
         shader.setTransMap(transMap->getGLTypes().tex);
         shader.setVague(vague / 256.0f);
-        shader.setTexSize(p->scRes);
+        shader.setTexSize(p->scResLores);
     } else {
         SimpleTransShader &shader = simpleShader;
         shader.bind();
         shader.applyViewportProj();
         shader.setFrozenScene(p->frozenScene.tex);
         shader.setCurrentScene(currentScene.tex);
-        shader.setTexSize(p->scRes);
+        shader.setTexSize(p->scResLores);
     }
     
     glState.blend.pushSet(false);
@@ -1923,39 +1936,52 @@ void Graphics::fadein(int duration) {
 Bitmap *Graphics::snapToBitmap() {
     Bitmap *bitmap = new Bitmap(width(), height());
     
-    p->compositeToBuffer(bitmap->getGLTypes());
+    if (p->scale > 1.f) {
+        /* Scripts expect a picture of screen size */
+        p->screen.composite();
+        GLMeta::blitBegin(bitmap->getGLTypes());
+        GLMeta::blitSource(p->screen.getPP().frontBuffer());
+        GLMeta::blitRectangle(IntRect(0, 0, p->scRes.x, p->scRes.y),
+                              IntRect(0, 0, width(), height()), true);
+        GLMeta::blitEnd();
+    }
+    else
+        p->compositeToBuffer(bitmap->getGLTypes());
     
     /* Taint entire bitmap */
     bitmap->taintArea(IntRect(0, 0, width(), height()));
     return bitmap;
 }
 
-int Graphics::width() const { return p->scRes.x; }
+int Graphics::width() const { return p->scResLores.x; }
 
-int Graphics::height() const { return p->scRes.y; }
+int Graphics::height() const { return p->scResLores.y; }
+
+float Graphics::renderScale() const { return p->scale; }
 
 void Graphics::resizeScreen(int width, int height) {
     p->threadData->rqWindowAdjust.wait();
     p->checkResize(true);
     
-    Vec2i size(width, height);
+    const Vec2i lores(width, height);
     
-    if (p->scRes == size)
+    if (p->scResLores == lores)
         return;
     
-    p->scRes = size;
+    p->scResLores = lores;
+    p->scRes = Vec2i((int) lround(p->scale * width), (int) lround(p->scale * height));
     
-    p->screen.setResolution(width, height);
+    p->screen.setResolution(p->scRes.x, p->scRes.y);
     
     if (p->integerScaleActive)
         p->rebuildIntegerScaleBuffer();
     
-    TEXFBO::allocEmpty(p->frozenScene, width, height);
+    TEXFBO::allocEmpty(p->frozenScene, p->scRes.x, p->scRes.y);
     
-    FloatRect screenRect(0, 0, width, height);
+    FloatRect screenRect(0, 0, p->scRes.x, p->scRes.y);
     p->screenQuad.setTexPosRect(screenRect, screenRect);
     
-    glState.scissorBox.set(IntRect(0, 0, p->scRes.x, p->scRes.y));
+    glState.scissorBox.set(IntRect(0, 0, width, height));
     
     shState->eThread().requestWindowResize(width, height);
     
@@ -2026,7 +2052,17 @@ void Graphics::playMovie(const char *filename, int volume_, bool skippable) {
 
 void Graphics::screenshot(const char *filename) {
     p->threadData->rqWindowAdjust.wait();
-    Bitmap *ss = snapToBitmap();
+    Bitmap *ss;
+    
+    if (p->scale > 1.f) {
+        /* Keep every drawn pixel */
+        ss = new Bitmap(p->scRes.x, p->scRes.y);
+        p->compositeToBuffer(ss->getGLTypes());
+        ss->taintArea(IntRect(0, 0, p->scRes.x, p->scRes.y));
+    }
+    else
+        ss = snapToBitmap();
+    
     ss->saveToFile(filename);
     ss->dispose();
     delete ss;
@@ -2154,7 +2190,7 @@ void Graphics::setThreadsafe(bool value)
 
 double Graphics::getScale() const {
     p->checkResize();
-    return (double)(p->winSize.y / p->backingScaleFactor) / p->scRes.y;
+    return (double)(p->winSize.y / p->backingScaleFactor) / p->scResLores.y;
     
 }
 
@@ -2165,8 +2201,8 @@ void Graphics::setScale(double factor) {
     if (factor == getScale())
         return;
     
-    int widthpx = p->scRes.x * factor;
-    int heightpx = p->scRes.y * factor;
+    int widthpx = p->scResLores.x * factor;
+    int heightpx = p->scResLores.y * factor;
     
     shState->eThread().requestWindowResize(widthpx, heightpx);
 }

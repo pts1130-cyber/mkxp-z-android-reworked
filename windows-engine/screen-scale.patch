@@ -1,0 +1,2805 @@
+diff --git a/binding/graphics-binding.cpp b/binding/graphics-binding.cpp
+index fb7998d..de08055 100644
+--- a/binding/graphics-binding.cpp
++++ b/binding/graphics-binding.cpp
+@@ -278,6 +278,14 @@ RB_METHOD_GUARD(graphicsSnapToBitmap)
+ }
+ RB_METHOD_GUARD_END
+ 
++/* Pixels drawn per screen unit, 1.0 unless mkxp.json raises it */
++RB_METHOD(graphicsRenderScale)
++{
++    RB_UNUSED_PARAM;
++
++    return rb_float_new(shState->graphics().renderScale());
++}
++
+ RB_METHOD(graphicsResizeScreen)
+ {
+     RB_UNUSED_PARAM;
+@@ -441,6 +449,7 @@ void graphicsBindingInit()
+     _rb_define_module_function(module, "fadeout", graphicsFadeout);
+     _rb_define_module_function(module, "fadein", graphicsFadein);
+     _rb_define_module_function(module, "snap_to_bitmap", graphicsSnapToBitmap);
++    _rb_define_module_function(module, "render_scale", graphicsRenderScale);
+     _rb_define_module_function(module, "resize_screen", graphicsResizeScreen);
+     _rb_define_module_function(module, "resize_window", graphicsResizeWindow);
+     _rb_define_module_function(module, "center", graphicsCenter);
+diff --git a/src/config.cpp b/src/config.cpp
+index 569d40f..381fed2 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -146,6 +146,7 @@ void Config::read(int argc, char *argv[]) {
+         {"enableHires", false},
+         {"textureScalingFactor", 1.},
+         {"framebufferScalingFactor", 1.},
++        {"hiresSmoothing", true},
+         {"atlasScalingFactor", 1.},
+         {"vsync", false},
+         {"defScreenW", 0},
+@@ -291,6 +292,7 @@ try { exp } catch (...) {}
+     SET_OPT(textureScalingFactor, number);
+     SET_OPT(framebufferScalingFactor, number);
+     SET_OPT(atlasScalingFactor, number);
++    SET_OPT(hiresSmoothing, boolean);
+     SET_OPT(winResizable, boolean);
+     SET_OPT(vsync, boolean);
+     SET_STRINGOPT(windowTitle, windowTitle);
+@@ -348,6 +350,27 @@ try { exp } catch (...) {}
+     BINDING_NAME(l);
+     BINDING_NAME(r);
+     
++    /* Factor below 1: pick it from the display. The short side is used so that
++     * rotating the device does not change the answer. */
++    if (enableHires && framebufferScalingFactor < 1.) {
++        framebufferScalingFactor = 1.;
++        SDL_DisplayMode dm;
++        if (defScreenW > 0 && defScreenH > 0 && SDL_GetDesktopDisplayMode(0, &dm) == 0) {
++            const double longSide = std::max(dm.w, dm.h), shortSide = std::min(dm.w, dm.h);
++            const double fit = std::min(longSide / defScreenW, shortSide / defScreenH);
++            framebufferScalingFactor = clamp((int) floor(fit + .15), 1, 3);
++        }
++    }
++    if (enableHires && framebufferScalingFactor == 1. && textureScalingFactor <= 1.)
++        enableHires = false;
++    /* The enlarged picture rarely fits the window in whole steps */
++    if (enableHires && hiresSmoothing) {
++        if (smoothScaling == 0)
++            smoothScaling = 1;
++        if (smoothScalingDown == 0)
++            smoothScalingDown = 1;
++    }
++
+     rgssVersion = clamp(rgssVersion, 0, 3);
+     SE.sourceCount = clamp(SE.sourceCount, 1, 64);
+     BGM.trackCount = clamp(BGM.trackCount, 1, 16);
+diff --git a/src/config.h b/src/config.h
+index df9cf6e..f6a9f89 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -55,6 +55,7 @@ struct Config {
+     bool enableHires;
+     double textureScalingFactor;
+     double framebufferScalingFactor;
++    bool hiresSmoothing;
+     double atlasScalingFactor;
+     bool vsync;
+     
+diff --git a/src/display/arcshader.cpp b/src/display/arcshader.cpp
+index 1e947a2..9463141 100644
+--- a/src/display/arcshader.cpp
++++ b/src/display/arcshader.cpp
+@@ -25,8 +25,10 @@
+ #include "exception.h"
+ #include "gl-util.h"
+ #include "glstate.h"
++#include "graphics.h"
+ #include "quad.h"
+ #include "shader.h"
++#include "sharedstate.h"
+ #include "util.h"
+ 
+ #include <SDL_rect.h>
+@@ -380,7 +382,7 @@ struct ARCShaderPrivate
+ 				continue;
+ 			}
+ 
+-			TEX::ID id = nullOrDisposed(t.bitmap) ? TEX::ID(0) : t.bitmap->getGLTypes().tex;
++			TEX::ID id = nullOrDisposed(t.bitmap) ? TEX::ID(0) : t.bitmap->shownGLTypes().tex;
+ 
+ 			gl.ActiveTexture(GL_TEXTURE0 + unit);
+ 			TEX::bind(id);
+@@ -529,7 +531,10 @@ void ARCShader::postProcess(ARCShader *const *passes, int count,
+ 	if (n == 0)
+ 		return;
+ 
+-	SDL_Rect a = { rect.x, rect.y, rect.w, rect.h };
++	/* rect is in screen units, the target may hold several pixels per unit */
++	const float ts = shState->graphics().targetScale();
++	SDL_Rect a = { (int) lround(rect.x * ts), (int) lround(rect.y * ts),
++	               (int) lround(rect.w * ts), (int) lround(rect.h * ts) };
+ 	SDL_Rect b = { screen.x, screen.y, screen.w, screen.h };
+ 	SDL_Rect c;
+ 	if (!SDL_IntersectRect(&a, &b, &c))
+@@ -557,7 +562,7 @@ void ARCShader::postProcess(ARCShader *const *passes, int count,
+ 
+ 	const IntRect sceneRegion(0, 0, r.w, r.h);
+ 	const Vec4 sceneRect = regionRect(sceneRegion, post.sceneSize);
+-	const Vec2 sceneTexel(1.f / post.sceneSize.x, 1.f / post.sceneSize.y);
++	const Vec2 sceneTexel(ts / post.sceneSize.x, ts / post.sceneSize.y);
+ 
+ 	TEX::ID inTex = post.scene;
+ 	Vec2i inAlloc = post.sceneSize;
+@@ -609,16 +614,18 @@ void ARCShader::postProcess(ARCShader *const *passes, int count,
+ 		shader.applyViewportProj();
+ 		shader.setTexSize(inAlloc);
+ 
+-		const float sx = (float) r.w / (outPos.w * post.sceneSize.x);
+-		const float sy = (float) r.h / (outPos.h * post.sceneSize.y);
++		const float os = last ? ts : 1.f;
++		const FloatRect outUnit(outPos.x / os, outPos.y / os, outPos.w / os, outPos.h / os);
++		const float sx = (float) r.w / (outUnit.w * post.sceneSize.x);
++		const float sy = (float) r.h / (outUnit.h * post.sceneSize.y);
+ 		const Vec4 inRect = regionRect(inRegion, inAlloc);
+ 
+-		gl.Uniform2f(pr.engine[U_Texel], 1.f / inAlloc.x, 1.f / inAlloc.y);
+-		gl.Uniform2f(pr.engine[U_Size], (float) outPos.w, (float) outPos.h);
++		gl.Uniform2f(pr.engine[U_Texel], ts / inAlloc.x, ts / inAlloc.y);
++		gl.Uniform2f(pr.engine[U_Size], outPos.w / ts, outPos.h / ts);
+ 		gl.Uniform4f(pr.engine[U_Rect], inRect.x, inRect.y, inRect.z, inRect.w);
+ 		gl.Uniform2f(pr.engine[U_SceneTexel], sceneTexel.x, sceneTexel.y);
+ 		gl.Uniform4f(pr.engine[U_SceneRect], sceneRect.x, sceneRect.y, sceneRect.z, sceneRect.w);
+-		gl.Uniform4f(pr.engine[U_SceneXform], sx, sy, -outPos.x * sx, -outPos.y * sy);
++		gl.Uniform4f(pr.engine[U_SceneXform], sx, sy, -outUnit.x * sx, -outUnit.y * sy);
+ 
+ 		gl.ActiveTexture(GL_TEXTURE1);
+ 		TEX::bind(post.scene);
+@@ -629,7 +636,7 @@ void ARCShader::postProcess(ARCShader *const *passes, int count,
+ 
+ 		TEX::bind(inTex);
+ 
+-		post.quad->setTexPosRect(FloatRect(inRegion), FloatRect(outPos));
++		post.quad->setTexPosRect(FloatRect(inRegion), outUnit);
+ 		post.quad->draw();
+ 
+ 		if (!last)
+diff --git a/src/display/bitmap.cpp b/src/display/bitmap.cpp
+index 6fcb83c..907705a 100644
+--- a/src/display/bitmap.cpp
++++ b/src/display/bitmap.cpp
+@@ -256,6 +256,9 @@ struct BitmapPrivate
+ 
+     // For high-resolution texture replacement.
+     Bitmap *selfHires;
++    /* selfHires was made by renderTwin; newer than this picture while twinNew */
++    bool twin;
++    bool twinNew;
+     Bitmap *selfLores;
+     bool assumingRubyGC;
+     
+@@ -270,6 +273,8 @@ struct BitmapPrivate
+     : self(self),
+     megaSurface(0),
+     selfHires(0),
++    twin(false),
++    twinNew(false),
+     selfLores(0),
+     surface(0),
+     assumingRubyGC(false),
+@@ -421,7 +426,7 @@ struct BitmapPrivate
+         flushPending();
+         
+         if (selfHires) {
+-            selfHires->bindTex(shader, substituteLoresSize);
++            selfHires->bindTex(shader, twin || substituteLoresSize);
+             return;
+         }
+ 
+@@ -444,6 +449,9 @@ struct BitmapPrivate
+         }
+     }
+     
++    void fillTwin();
++    void pullTwin();
++
+     void bindFBO()
+     {
+         flushPending();
+@@ -1069,7 +1077,7 @@ Bitmap::Bitmap(const char *filename)
+     std::string filenameStd = filename;
+     Bitmap *hiresBitmap = nullptr;
+     // TODO: once C++20 is required, switch to filenameStd.starts_with(hiresPrefix)
+-    if (shState->config().enableHires && filenameStd.compare(0, hiresPrefix.size(), hiresPrefix) != 0) {
++    if (shState->config().enableHires && shState->config().textureScalingFactor > 1. && filenameStd.compare(0, hiresPrefix.size(), hiresPrefix) != 0) {
+         // Look for a high-res version of the file.
+         std::string hiresFilename = hiresPrefix + filenameStd;
+         try {
+@@ -1224,7 +1232,7 @@ Bitmap::Bitmap(int width, int height, bool isHires)
+     
+     Bitmap *hiresBitmap = nullptr;
+ 
+-    if (shState->config().enableHires && !isHires) {
++    if (shState->config().enableHires && shState->config().textureScalingFactor > 1. && !isHires) {
+         // Create a high-res version as well.
+         double scalingFactor = shState->config().textureScalingFactor;
+         int hiresWidth = (int)lround(scalingFactor * width);
+@@ -1305,7 +1313,8 @@ Bitmap::Bitmap(const Bitmap &other, int frame)
+     other.ensureNonMega();
+     if (frame > -2) other.ensureAnimated();
+     
+-    if (other.hasHires()) {
++    other.p->pullTwin();
++    if (other.hasHires() && !other.p->twin) {
+         Debug() << "BUG: High-res Bitmap from animation not implemented";
+     }
+ 
+@@ -1716,7 +1725,7 @@ void Bitmap::stretchBlt(IntRect destRect,
+         destWidth = destRect.w * p->selfHires->width() / width();
+         destHeight = destRect.h * p->selfHires->height() / height();
+ 
+-        p->selfHires->stretchBlt(IntRect(destX, destY, destWidth, destHeight), source, sourceRect, opacity);
++        p->selfHires->stretchBlt(IntRect(destX, destY, destWidth, destHeight), source, sourceRect, opacity, smooth, mode);
+         return;
+     }
+ 
+@@ -1727,7 +1736,7 @@ void Bitmap::stretchBlt(IntRect destRect,
+         sourceWidth = sourceRect.w * source.getHires()->width() / source.width();
+         sourceHeight = sourceRect.h * source.getHires()->height() / source.height();
+ 
+-        stretchBlt(destRect, *source.getHires(), IntRect(sourceX, sourceY, sourceWidth, sourceHeight), opacity);
++        stretchBlt(destRect, *source.getHires(), IntRect(sourceX, sourceY, sourceWidth, sourceHeight), opacity, smooth || source.p->twin, mode);
+         return;
+     }
+ 
+@@ -2352,7 +2361,9 @@ Color Bitmap::getPixel(int x, int y) const
+     GUARD_MEGA;
+     GUARD_ANIMATED;
+     
+-    if (hasHires()) {
++    if (p->twin)
++        p->pullTwin();
++    else if (hasHires()) {
+         Debug() << "GAME BUG: Game is calling getPixel on low-res Bitmap; you may want to patch the game to improve graphics quality.";
+ 
+         int xHires = x * p->selfHires->width() / width();
+@@ -2436,6 +2447,8 @@ IntRect Bitmap::alphaBounds(int threshold, const IntRect &region) const
+     if (x1 <= x0 || y1 <= y0)
+         return IntRect(0, 0, 0, 0);
+ 
++    p->pullTwin();
++
+     if (!p->surface)
+     {
+         p->allocSurface();
+@@ -2575,7 +2588,9 @@ bool Bitmap::getRaw(void *output, int output_size)
+     
+     guardDisposed();
+     
+-    if (hasHires()) {
++    p->pullTwin();
++
++    if (hasHires() && !p->twin) {
+         Debug() << "GAME BUG: Game is calling getRaw on low-res Bitmap; you may want to patch the game to improve graphics quality.";
+     }
+ 
+@@ -2596,7 +2611,7 @@ void Bitmap::replaceRaw(void *pixel_data, int size)
+     
+     GUARD_MEGA;
+     
+-    if (hasHires()) {
++    if (hasHires() && !p->twin) {
+         Debug() << "GAME BUG: Game is calling replaceRaw on low-res Bitmap; you may want to patch the game to improve graphics quality.";
+     }
+ 
+@@ -2609,6 +2624,8 @@ void Bitmap::replaceRaw(void *pixel_data, int size)
+     
+     TEX::bind(getGLTypes().tex);
+     TEX::uploadImage(w, h, pixel_data, GL_RGBA);
++    if (p->twin)
++        p->fillTwin();
+     
+     taintArea(IntRect(0,0,w,h));
+     p->onModified();
+@@ -2618,7 +2635,8 @@ void Bitmap::saveToFile(const char *filename)
+ {
+     guardDisposed();
+     
+-    if (hasHires()) {
++    p->pullTwin();
++    if (hasHires() && !p->twin) {
+         Debug() << "GAME BUG: Game is calling saveToFile on low-res Bitmap; you may want to patch the game to improve graphics quality.";
+     }
+ 
+@@ -3305,6 +3323,16 @@ void Bitmap::setInitFont(Font *value)
+     p->font = value;
+ }
+ 
++bool Bitmap::hasTwin() const
++{
++    return p->twin;
++}
++
++TEXFBO &Bitmap::shownGLTypes() const
++{
++    return p->twin ? p->selfHires->getGLTypes() : p->getGLTypes();
++}
++
+ TEXFBO &Bitmap::getGLTypes() const
+ {
+     return p->getGLTypes();
+@@ -4016,6 +4044,76 @@ void Bitmap::gpuDrawn()
+ {
+     guardDisposed();
+     p->onModified();
++    p->twinNew = p->twin;
++}
++
++/* Bring the 3D drawn into the copy back before this picture's pixels are read */
++void BitmapPrivate::pullTwin()
++{
++    if (!twinNew)
++        return;
++    twinNew = false;
++
++    TEXFBO &src = selfHires->getGLTypes();
++    glState.scissorTest.pushSet(false);
++    GLMeta::blitBegin(gl);
++    GLMeta::blitSource(src);
++    GLMeta::blitRectangle(IntRect(0, 0, src.width, src.height),
++                          IntRect(0, 0, gl.width, gl.height), true);
++    GLMeta::blitEnd();
++    glState.scissorTest.pop();
++
++    if (surface)
++    {
++        SDL_FreeSurface(surface);
++        surface = 0;
++    }
++}
++
++void BitmapPrivate::fillTwin()
++{
++    TEXFBO src = gl;
++    src.selfHires = 0;
++    TEXFBO &dst = selfHires->getGLTypes();
++
++    glState.scissorTest.pushSet(false);
++    GLMeta::blitBegin(dst);
++    GLMeta::blitSource(src);
++    GLMeta::blitRectangle(IntRect(0, 0, src.width, src.height),
++                          IntRect(0, 0, dst.width, dst.height));
++    GLMeta::blitEnd();
++    glState.scissorTest.pop();
++
++    selfHires->gpuDrawn();
++    twinNew = false;
++}
++
++Bitmap *Bitmap::renderTwin(float scale)
++{
++    guardDisposed();
++
++    if (p->selfHires)
++        return p->selfHires;
++
++    if (scale <= 1.f || p->animation.enabled || p->megaSurface || p->selfLores)
++        return this;
++
++    const int w = (int) lround(width() * scale);
++    const int h = (int) lround(height() * scale);
++    if (w > maxSize() || h > maxSize())
++        return this;
++
++    Bitmap *t = new Bitmap(w, h, true);
++    t->setLores(this);
++
++    p->flushPending();
++    p->selfHires = t;
++    p->twin = true;
++    t->modified.connect([this]() { p->twinNew = true; p->onModified(); });
++    p->gl.selfHires = &t->getGLTypes();
++    p->fillTwin();
++
++    return t;
+ }
+ 
+ int Bitmap::maxSize(){
+diff --git a/src/display/bitmap.h b/src/display/bitmap.h
+index 06cc86a..07a694b 100644
+--- a/src/display/bitmap.h
++++ b/src/display/bitmap.h
+@@ -190,6 +190,17 @@ public:
+ 	/* ARC: something outside Bitmap drew into getGLTypes().fbo */
+ 	void gpuDrawn();
+ 
++	/* Picture the GPU draws 3D into: this one, or a copy with scale times
++	 * the pixels that sprites then show instead */
++	Bitmap *renderTwin(float scale);
++
++	/* That copy is drawn in place of this picture at this picture's size, so
++	 * users of coordinates and texels need not know about it */
++	bool hasTwin() const;
++
++	/* Texture to show: the copy's if there is one */
++	TEXFBO &shownGLTypes() const;
++
+ 	sigslot::signal<> modified;
+ 
+ 	static int maxSize();
+diff --git a/src/display/gl/texpool.cpp b/src/display/gl/texpool.cpp
+index 37aab8b..539797b 100644
+--- a/src/display/gl/texpool.cpp
++++ b/src/display/gl/texpool.cpp
+@@ -144,6 +144,7 @@ TEXFBO TexPool::request(int width, int height)
+ 
+ void TexPool::release(TEXFBO &obj)
+ {
++	obj.selfHires = 0;
+ 	if (obj.tex == TEX::ID(0) || obj.fbo == FBO::ID(0))
+ 	{
+ 		TEXFBO::fini(obj);
+diff --git a/src/display/graphics.cpp b/src/display/graphics.cpp
+index ed414dc..2ffef1d 100644
+--- a/src/display/graphics.cpp
++++ b/src/display/graphics.cpp
+@@ -1465,6 +1465,19 @@ void Graphics::fadein(int duration) {
+ Bitmap *Graphics::snapToBitmap() {
+     p->screen.composite();
+ 
++    if (shState->config().enableHires && shState->config().textureScalingFactor <= 1.) {
++        /* Scripts expect a picture of screen size */
++        Bitmap *snap = new Bitmap(width(), height());
++        GLMeta::blitBegin(snap->getGLTypes());
++        GLMeta::blitSource(p->screen.getPP().frontBuffer());
++        GLMeta::blitRectangle(IntRect(0, 0, widthHires(), heightHires()),
++                              IntRect(0, 0, width(), height()), true);
++        GLMeta::blitEnd();
++        snap->gpuDrawn();
++
++        return snap;
++    }
++
+     if (shState->config().enableHires) {
+         // TODO: Maybe don't reconstruct this struct every time?
+         TEXFBO tf;
+@@ -1490,6 +1503,14 @@ bool Graphics::isPingPongFramebufferActive() const {
+     return p->screen.getPP().frontBuffer().fbo == FBO::boundFramebufferID || p->screen.getPP().backBuffer().fbo == FBO::boundFramebufferID;
+ }
+ 
++float Graphics::renderScale() const {
++    return shState->config().enableHires ? (float) shState->config().framebufferScalingFactor : 1.f;
++}
++
++float Graphics::targetScale() const {
++    return isPingPongFramebufferActive() ? renderScale() : 1.f;
++}
++
+ int Graphics::displayContentWidth() const {
+     return p->scSize.x;
+ }
+@@ -1600,7 +1621,21 @@ void Graphics::playMovie(const char *filename, int volume_, bool skippable) {
+ 
+ void Graphics::screenshot(const char *filename) {
+     p->threadData->rqWindowAdjust.wait();
+-    Bitmap *ss = snapToBitmap();
++    Bitmap *ss;
++
++    if (renderScale() > 1.f) {
++        /* Keep every drawn pixel */
++        p->screen.composite();
++        ss = new Bitmap(widthHires(), heightHires());
++        GLMeta::blitBegin(ss->getGLTypes());
++        GLMeta::blitSource(p->screen.getPP().frontBuffer());
++        GLMeta::blitRectangle(IntRect(0, 0, widthHires(), heightHires()), Vec2i(0, 0));
++        GLMeta::blitEnd();
++        ss->gpuDrawn();
++    } else {
++        ss = snapToBitmap();
++    }
++
+     ss->saveToFile(filename);
+     ss->dispose();
+     delete ss;
+diff --git a/src/display/graphics.h b/src/display/graphics.h
+index ac5ab55..57e6a67 100644
+--- a/src/display/graphics.h
++++ b/src/display/graphics.h
+@@ -61,6 +61,10 @@ public:
+ 	int widthHires() const;
+ 	int heightHires() const;
+ 	bool isPingPongFramebufferActive() const;
++	/* Pixels drawn per screen unit (framebufferScalingFactor, 1 when off) */
++	float renderScale() const;
++	/* The same while the screen itself is the render target, 1 otherwise */
++	float targetScale() const;
+     int displayContentWidth() const;
+     int displayContentHeight() const;
+     int displayWidth() const;
+diff --git a/src/display/mesh3d.cpp b/src/display/mesh3d.cpp
+index f934694..b821632 100644
+--- a/src/display/mesh3d.cpp
++++ b/src/display/mesh3d.cpp
+@@ -1,1059 +1,1063 @@
+-/*
+-** mesh3d.cpp
+-**
+-** Textured, vertex coloured triangle lists drawn into a Bitmap with a
+-** camera matrix and a depth buffer. Wrapping and filtering are done in the
+-** fragment shader so non power of two pictures can repeat on GLES2 and the
+-** texture state shared with the rest of the engine is never changed.
+-** Opaque and blended groups whose picture size the GL can mipmap sample a
+-** mipmapped copy instead (trilinear, anisotropic when offered), so far,
+-** minified ground does not shimmer when the camera moves.
+-** Blended groups are drawn premultiplied and the target is turned back to
+-** straight alpha afterwards, so a half transparent picture on a cleared
+-** Bitmap shows its own colour, not a darkened one, when a sprite draws it.
+-*/
+-
+-#include "mesh3d.h"
+-
+-#include "sharedstate.h"
+-#include "bitmap.h"
+-#include "etc-internal.h"
+-#include "exception.h"
+-#include "debugwriter.h"
+-
+-#include "gl-util.h"
+-#include "gl-meta.h"
+-#include "shader.h"
+-#include "glstate.h"
+-
+-#include <SDL_video.h>
+-
+-#include <algorithm>
+-#include <map>
+-#include <math.h>
+-#include <stdio.h>
+-#include <stddef.h>
+-#include <string.h>
+-#include <vector>
+-
+-#ifndef GL_RENDERBUFFER
+-#define GL_RENDERBUFFER 0x8D41
+-#endif
+-#ifndef GL_DEPTH_ATTACHMENT
+-#define GL_DEPTH_ATTACHMENT 0x8D00
+-#endif
+-#ifndef GL_DEPTH_COMPONENT16
+-#define GL_DEPTH_COMPONENT16 0x81A5
+-#endif
+-#ifndef GL_FRAMEBUFFER_COMPLETE
+-#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+-#endif
+-#ifndef GL_DEPTH_TEST
+-#define GL_DEPTH_TEST 0x0B71
+-#endif
+-#ifndef GL_LEQUAL
+-#define GL_LEQUAL 0x0203
+-#endif
+-#ifndef GL_DEPTH_BUFFER_BIT
+-#define GL_DEPTH_BUFFER_BIT 0x00000100
+-#endif
+-#ifndef GL_LINEAR_MIPMAP_LINEAR
+-#define GL_LINEAR_MIPMAP_LINEAR 0x2703
+-#endif
+-#ifndef GL_MIRRORED_REPEAT
+-#define GL_MIRRORED_REPEAT 0x8370
+-#endif
+-#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+-#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+-#endif
+-#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+-#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+-#endif
+-
+-#ifdef GLES2_HEADER
+-#define M3D_CALL GL_APIENTRY
+-#else
+-#define M3D_CALL APIENTRY
+-#endif
+-
+-namespace
+-{
+-
+-struct DepthFuns
+-{
+-	void (M3D_CALL *GenRenderbuffers)(GLsizei, GLuint *);
+-	void (M3D_CALL *DeleteRenderbuffers)(GLsizei, const GLuint *);
+-	void (M3D_CALL *BindRenderbuffer)(GLenum, GLuint);
+-	void (M3D_CALL *RenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei);
+-	void (M3D_CALL *FramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
+-	GLenum (M3D_CALL *CheckFramebufferStatus)(GLenum);
+-	void (M3D_CALL *DepthFunc)(GLenum);
+-	void (M3D_CALL *DepthMask)(GLboolean);
+-
+-	bool loaded;
+-	bool ok;
+-};
+-
+-DepthFuns df;
+-
+-void *getProc(const char *name)
+-{
+-	void *f = SDL_GL_GetProcAddress(name);
+-	if (f)
+-		return f;
+-
+-	std::string ext = std::string(name) + "EXT";
+-	return SDL_GL_GetProcAddress(ext.c_str());
+-}
+-
+-bool loadDepthFuns()
+-{
+-	if (df.loaded)
+-		return df.ok;
+-
+-	df.loaded = true;
+-
+-#define M3D_LOAD(n) *(void **) &df.n = getProc("gl" #n)
+-	M3D_LOAD(GenRenderbuffers);
+-	M3D_LOAD(DeleteRenderbuffers);
+-	M3D_LOAD(BindRenderbuffer);
+-	M3D_LOAD(RenderbufferStorage);
+-	M3D_LOAD(FramebufferRenderbuffer);
+-	M3D_LOAD(CheckFramebufferStatus);
+-	M3D_LOAD(DepthFunc);
+-	M3D_LOAD(DepthMask);
+-#undef M3D_LOAD
+-
+-	df.ok = df.GenRenderbuffers && df.DeleteRenderbuffers && df.BindRenderbuffer &&
+-	        df.RenderbufferStorage && df.FramebufferRenderbuffer &&
+-	        df.CheckFramebufferStatus && df.DepthFunc && df.DepthMask;
+-
+-	if (!df.ok)
+-		Debug() << "Mesh3D: depth buffer functions missing";
+-
+-	return df.ok;
+-}
+-
+-/* One depth buffer for every target; GLES2 needs it to match the target size */
+-struct DepthBuffer
+-{
+-	GLuint id;
+-	int w, h;
+-} depthRB;
+-
+-bool bindDepth(int w, int h)
+-{
+-	if (depthRB.id && (depthRB.w != w || depthRB.h != h))
+-	{
+-		df.DeleteRenderbuffers(1, &depthRB.id);
+-		depthRB.id = 0;
+-	}
+-
+-	if (!depthRB.id)
+-	{
+-		df.GenRenderbuffers(1, &depthRB.id);
+-		df.BindRenderbuffer(GL_RENDERBUFFER, depthRB.id);
+-		df.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+-		df.BindRenderbuffer(GL_RENDERBUFFER, 0);
+-		depthRB.w = w;
+-		depthRB.h = h;
+-	}
+-
+-	df.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRB.id);
+-
+-	if (df.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+-	{
+-		df.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+-		return false;
+-	}
+-
+-	return true;
+-}
+-
+-void unbindDepth()
+-{
+-	df.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
+-}
+-
+-struct MipFuns
+-{
+-	void (M3D_CALL *GenerateMipmap)(GLenum);
+-	void (M3D_CALL *TexParameterf)(GLenum, GLenum, GLfloat);
+-	void (M3D_CALL *GetFloatv)(GLenum, GLfloat *);
+-
+-	bool loaded;
+-	bool ok;
+-	bool npot;
+-	float aniso;
+-};
+-
+-MipFuns mf;
+-
+-bool loadMipFuns()
+-{
+-	if (mf.loaded)
+-		return mf.ok;
+-
+-	mf.loaded = true;
+-	*(void **) &mf.GenerateMipmap = getProc("glGenerateMipmap");
+-	*(void **) &mf.TexParameterf = getProc("glTexParameterf");
+-	*(void **) &mf.GetFloatv = getProc("glGetFloatv");
+-	mf.ok = mf.GenerateMipmap != 0;
+-
+-	/* GLES2 mipmaps only power of two pictures unless the GL says otherwise */
+-	int esMajor = 0;
+-	const char *ver = (const char *) gl.GetString(GL_VERSION);
+-	if (ver)
+-	{
+-		const char *es = strstr(ver, "OpenGL ES ");
+-		if (es)
+-			sscanf(es + 10, "%d", &esMajor);
+-	}
+-	mf.npot = !gl.glsles || esMajor >= 3 || SDL_GL_ExtensionSupported("GL_OES_texture_npot");
+-
+-	mf.aniso = 0.f;
+-	if (mf.TexParameterf && mf.GetFloatv && SDL_GL_ExtensionSupported("GL_EXT_texture_filter_anisotropic"))
+-	{
+-		GLfloat m = 0.f;
+-		mf.GetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &m);
+-		mf.aniso = std::min(m, 4.0f);
+-	}
+-
+-	if (!mf.ok)
+-		Debug() << "Mesh3D: glGenerateMipmap missing, no mipmaps";
+-
+-	return mf.ok;
+-}
+-
+-/* Mipmapped copy of one picture, refreshed when the picture changes, freed with it */
+-struct MipTex
+-{
+-	TEX::ID tex;
+-	bool dirty;
+-	sigslot::connection mod, gone;
+-};
+-
+-std::map<Bitmap *, MipTex *> mips;
+-
+-bool isPot(int v)
+-{
+-	return v > 0 && (v & (v - 1)) == 0;
+-}
+-
+-void dropMip(Bitmap *b)
+-{
+-	std::map<Bitmap *, MipTex *>::iterator it = mips.find(b);
+-	if (it == mips.end())
+-		return;
+-
+-	MipTex *m = it->second;
+-	m->mod.disconnect();
+-	m->gone.disconnect();
+-	TEX::del(m->tex);
+-	delete m;
+-	mips.erase(it);
+-}
+-
+-/* Bring the copy up to date (binds framebuffers: call before binding the target) */
+-MipTex *prepareMip(Bitmap *b)
+-{
+-	if (!loadMipFuns())
+-		return 0;
+-
+-	const TEXFBO &src = b->getGLTypes();
+-	if (src.width <= 0 || src.height <= 0)
+-		return 0;
+-	if (!mf.npot && (!isPot(src.width) || !isPot(src.height)))
+-		return 0;
+-
+-	MipTex *m;
+-	std::map<Bitmap *, MipTex *>::iterator it = mips.find(b);
+-	if (it != mips.end())
+-	{
+-		m = it->second;
+-	}
+-	else
+-	{
+-		m = new MipTex();
+-		m->tex = TEX::gen();
+-		m->dirty = true;
+-		TEX::bind(m->tex);
+-		TEX::allocEmpty(src.width, src.height);
+-		m->mod = b->modified.connect([m]() { m->dirty = true; });
+-		m->gone = b->wasDisposed.connect([b]() { dropMip(b); });
+-		mips[b] = m;
+-	}
+-
+-	if (m->dirty)
+-	{
+-		FBO::bind(src.fbo);
+-		TEX::bind(m->tex);
+-		gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, src.width, src.height);
+-		mf.GenerateMipmap(GL_TEXTURE_2D);
+-		m->dirty = false;
+-	}
+-
+-	return m;
+-}
+-
+-GLint wrapMode(int w)
+-{
+-	return w == 1 ? GL_REPEAT : w == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE;
+-}
+-
+-const char meshVert[] =
+-"uniform mat4 mvp;\n"
+-"uniform vec4 eyeFade;\n"
+-"uniform vec2 fadeRange;\n"
+-"attribute vec3 position;\n"
+-"attribute vec2 texCoord;\n"
+-"attribute vec4 color;\n"
+-"varying highp vec2 v_uv;\n"
+-"varying lowp vec4 v_color;\n"
+-"void main()\n"
+-"{\n"
+-"	vec4 p = mvp * vec4(position, 1.0);\n"
+-"	p.y = -p.y;\n"
+-"	gl_Position = p;\n"
+-"	v_uv = texCoord;\n"
+-"	float k = smoothstep(fadeRange.x, fadeRange.y, distance(position, eyeFade.xyz));\n"
+-"	v_color = vec4(color.rgb, color.a * mix(1.0, k, eyeFade.w));\n"
+-"}\n";
+-
+-const char meshFrag[] =
+-"#if defined(GLSLES) && !defined(GL_FRAGMENT_PRECISION_HIGH)\n"
+-"#define HP mediump\n"
+-"#else\n"
+-"#define HP highp\n"
+-"#endif\n"
+-"uniform sampler2D texture;\n"
+-"uniform HP vec2 texSize;\n"
+-"uniform vec2 wrap;\n"
+-"uniform float useTex;\n"
+-"uniform float smoothTex;\n"
+-"uniform float hwTex;\n"
+-"uniform float alphaMode;\n"
+-"uniform vec4 tint;\n"
+-"uniform vec3 addColor;\n"
+-"varying HP vec2 v_uv;\n"
+-"varying lowp vec4 v_color;\n"
+-"HP float wrapTexel(HP float i, HP float n, float m)\n"
+-"{\n"
+-"	if (m < 0.5) return clamp(i, 0.0, n - 1.0);\n"
+-"	if (m < 1.5) return i - n * floor(i / n);\n"
+-"	HP float p = 2.0 * n;\n"
+-"	HP float j = i - p * floor(i / p);\n"
+-"	return j < n ? j : p - 1.0 - j;\n"
+-"}\n"
+-"vec4 texel(HP vec2 i)\n"
+-"{\n"
+-"	HP vec2 j = vec2(wrapTexel(i.x, texSize.x, wrap.x), wrapTexel(i.y, texSize.y, wrap.y));\n"
+-"	return texture2D(texture, (j + 0.5) / texSize);\n"
+-"}\n"
+-"void main()\n"
+-"{\n"
+-"	vec4 c = v_color;\n"
+-"	if (useTex > 0.5)\n"
+-"	{\n"
+-"		HP vec2 p = v_uv * texSize;\n"
+-"		vec4 t;\n"
+-"		if (hwTex > 0.5)\n"
+-"			t = texture2D(texture, v_uv);\n"
+-"		else if (smoothTex > 0.5)\n"
+-"		{\n"
+-"			HP vec2 q = p - 0.5;\n"
+-"			HP vec2 i0 = floor(q);\n"
+-"			vec2 f = q - i0;\n"
+-"			t = mix(mix(texel(i0), texel(i0 + vec2(1.0, 0.0)), f.x),\n"
+-"			        mix(texel(i0 + vec2(0.0, 1.0)), texel(i0 + vec2(1.0, 1.0)), f.x), f.y);\n"
+-"		}\n"
+-"		else\n"
+-"			t = texel(floor(p));\n"
+-"		c *= t;\n"
+-"	}\n"
+-"	if (alphaMode < 0.5)\n"
+-"		c.a = 1.0;\n"
+-"	else if (alphaMode < 1.5)\n"
+-"	{\n"
+-"		if (c.a < 0.5) discard;\n"
+-"		c.a = 1.0;\n"
+-"	}\n"
+-"	c.rgb = c.rgb * tint.rgb + addColor;\n"
+-"	c.a *= tint.a;\n"
+-"	gl_FragColor = c;\n"
+-"}\n";
+-
+-class MeshShader : public Shader
+-{
+-public:
+-	MeshShader()
+-	{
+-		Shader::init((const unsigned char *) meshVert, sizeof(meshVert) - 1,
+-		             (const unsigned char *) meshFrag, sizeof(meshFrag) - 1,
+-		             "mesh3d", "mesh3d", "Mesh3DShader");
+-
+-		u_mvp = gl.GetUniformLocation(program, "mvp");
+-		u_texSize = gl.GetUniformLocation(program, "texSize");
+-		u_wrap = gl.GetUniformLocation(program, "wrap");
+-		u_useTex = gl.GetUniformLocation(program, "useTex");
+-		u_smooth = gl.GetUniformLocation(program, "smoothTex");
+-		u_hw = gl.GetUniformLocation(program, "hwTex");
+-		u_alpha = gl.GetUniformLocation(program, "alphaMode");
+-		u_tint = gl.GetUniformLocation(program, "tint");
+-		u_add = gl.GetUniformLocation(program, "addColor");
+-		u_tex = gl.GetUniformLocation(program, "texture");
+-		u_eyeFade = gl.GetUniformLocation(program, "eyeFade");
+-		u_fadeRange = gl.GetUniformLocation(program, "fadeRange");
+-	}
+-
+-	GLint u_mvp, u_texSize, u_wrap, u_useTex, u_smooth, u_hw, u_alpha, u_tint, u_add, u_tex;
+-	GLint u_eyeFade, u_fadeRange;
+-};
+-
+-MeshShader *meshShader;
+-bool meshShaderFailed;
+-
+-MeshShader *getMeshShader()
+-{
+-	if (meshShader || meshShaderFailed)
+-		return meshShader;
+-
+-	if (!loadDepthFuns())
+-	{
+-		meshShaderFailed = true;
+-		return 0;
+-	}
+-
+-	try {
+-		meshShader = new MeshShader();
+-	} catch (const Exception &e) {
+-		meshShaderFailed = true;
+-		Debug() << "Mesh3D shader unavailable:" << e.msg;
+-	}
+-
+-	return meshShader;
+-}
+-
+-struct MeshVertex
+-{
+-	float x, y, z, u, v, r, g, b, a;
+-};
+-
+-const VertexAttribute meshAttr[] =
+-{
+-	{ Shader::Position, 3, GL_FLOAT, (GLvoid *) offsetof(MeshVertex, x) },
+-	{ Shader::TexCoord, 2, GL_FLOAT, (GLvoid *) offsetof(MeshVertex, u) },
+-	{ Shader::Color,    4, GL_FLOAT, (GLvoid *) offsetof(MeshVertex, r) },
+-};
+-
+-bool m3dFinite(float v)
+-{
+-	return v == v && v - v == 0.0f;
+-}
+-
+-const char unpremulFrag[] =
+-"#if defined(GLSLES) && !defined(GL_FRAGMENT_PRECISION_HIGH)\n"
+-"#define HP mediump\n"
+-"#else\n"
+-"#define HP highp\n"
+-"#endif\n"
+-"uniform sampler2D texture;\n"
+-"varying HP vec2 v_uv;\n"
+-"void main()\n"
+-"{\n"
+-"	vec4 c = texture2D(texture, v_uv);\n"
+-"	gl_FragColor = c.a > 0.0 ? vec4(min(c.rgb / c.a, 1.0), c.a) : vec4(0.0);\n"
+-"}\n";
+-
+-class UnpremulShader : public Shader
+-{
+-public:
+-	UnpremulShader()
+-	{
+-		Shader::init((const unsigned char *) meshVert, sizeof(meshVert) - 1,
+-		             (const unsigned char *) unpremulFrag, sizeof(unpremulFrag) - 1,
+-		             "mesh3d", "mesh3d_unpremul", "Mesh3DUnpremulShader");
+-
+-		u_mvp = gl.GetUniformLocation(program, "mvp");
+-		u_tex = gl.GetUniformLocation(program, "texture");
+-	}
+-
+-	GLint u_mvp, u_tex;
+-};
+-
+-UnpremulShader *unpremulShader;
+-bool unpremulFailed;
+-
+-UnpremulShader *getUnpremulShader()
+-{
+-	if (unpremulShader || unpremulFailed)
+-		return unpremulShader;
+-
+-	try {
+-		unpremulShader = new UnpremulShader();
+-	} catch (const Exception &e) {
+-		unpremulFailed = true;
+-		Debug() << "Mesh3D unpremultiply shader unavailable:" << e.msg;
+-	}
+-
+-	return unpremulShader;
+-}
+-
+-const float identityMat[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+-
+-/* Whole-target quad for the alpha passes; its texture coordinates cover w x h of a texW x texH copy */
+-struct PassQuad
+-{
+-	GLMeta::VAO vao;
+-	bool ready;
+-} passQuad;
+-
+-void drawPassQuad(float su, float sv)
+-{
+-	if (!passQuad.ready)
+-	{
+-		passQuad.vao.attr = meshAttr;
+-		passQuad.vao.attrCount = sizeof(meshAttr) / sizeof(meshAttr[0]);
+-		passQuad.vao.vertSize = sizeof(MeshVertex);
+-		passQuad.vao.vbo = VBO::gen();
+-		passQuad.vao.ibo = IBO::gen();
+-		GLMeta::vaoInit(passQuad.vao);
+-		passQuad.ready = true;
+-	}
+-
+-	/* the mesh vertex shader flips y, so v runs from 1 at y = -1 to 0 at y = 1 */
+-	const MeshVertex v[4] =
+-	{
+-		{ -1, -1, 0, 0,  sv, 1, 1, 1, 1 },
+-		{  1, -1, 0, su, sv, 1, 1, 1, 1 },
+-		{ -1,  1, 0, 0,  0,  1, 1, 1, 1 },
+-		{  1,  1, 0, su, 0,  1, 1, 1, 1 },
+-	};
+-	const GLushort idx[6] = { 0, 1, 2, 2, 1, 3 };
+-
+-	GLMeta::vaoBind(passQuad.vao);
+-	VBO::bind(passQuad.vao.vbo);
+-	VBO::uploadData(sizeof(v), v);
+-	IBO::bind(passQuad.vao.ibo);
+-	IBO::uploadData(sizeof(idx), idx);
+-	gl.DrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+-	GLMeta::vaoUnbind(passQuad.vao);
+-}
+-
+-/* Bound target: rgb *= a in place, so straight content can take premultiplied blending */
+-void premultiplyTarget(MeshShader *shader)
+-{
+-	shader->bind();
+-	gl.UniformMatrix4fv(shader->u_mvp, 1, GL_FALSE, identityMat);
+-	gl.Uniform1f(shader->u_useTex, 0.0f);
+-	gl.Uniform1f(shader->u_alpha, 2.0f);
+-	gl.Uniform4f(shader->u_tint, 1, 1, 1, 1);
+-	gl.Uniform3f(shader->u_add, 0, 0, 0);
+-
+-	glState.blend.set(true);
+-	gl.BlendEquation(GL_FUNC_ADD);
+-	gl.BlendFuncSeparate(GL_ZERO, GL_DST_ALPHA, GL_ZERO, GL_ONE);
+-	drawPassQuad(1, 1);
+-	glState.blendMode.refresh();
+-}
+-
+-/* Copy of the target the unpremultiply pass reads; grows, never shrinks */
+-struct CopyTex
+-{
+-	TEX::ID tex;
+-	int w, h;
+-} copyTex;
+-
+-/* Bound target: rgb /= a (a = 0 gives 0), back to the straight alpha sprites expect */
+-void unpremultiplyTarget(int w, int h)
+-{
+-	UnpremulShader *shader = getUnpremulShader();
+-	if (!shader)
+-		return;
+-
+-	if (copyTex.w < w || copyTex.h < h)
+-	{
+-		if (copyTex.w == 0)
+-			copyTex.tex = TEX::gen();
+-		copyTex.w = std::max(copyTex.w, w);
+-		copyTex.h = std::max(copyTex.h, h);
+-		TEX::bind(copyTex.tex);
+-		TEX::allocEmpty(copyTex.w, copyTex.h);
+-		TEX::setRepeat(false);
+-		TEX::setSmooth(false);
+-	}
+-
+-	TEX::bind(copyTex.tex);
+-	gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+-
+-	shader->bind();
+-	gl.UniformMatrix4fv(shader->u_mvp, 1, GL_FALSE, identityMat);
+-	gl.Uniform1i(shader->u_tex, 0);
+-
+-	glState.blend.set(false);
+-	drawPassQuad((float) w / copyTex.w, (float) h / copyTex.h);
+-}
+-
+-} // namespace
+-
+-struct MeshGroup
+-{
+-	Bitmap *texture;
+-	int first, count;
+-	int wrapS, wrapT, alpha;
+-	bool smooth;
+-	bool visible;
+-};
+-
+-struct Mesh3DPrivate
+-{
+-	GLMeta::VAO vao;
+-	bool vaoReady;
+-	int vertexCount;
+-	std::vector<MeshGroup> groups;
+-	float eyeFade[5];
+-	bool eyeFadeOn;
+-
+-	Mesh3DPrivate()
+-	    : vaoReady(false),
+-	      vertexCount(0),
+-	      eyeFadeOn(false)
+-	{}
+-
+-	void ensureVAO()
+-	{
+-		if (vaoReady)
+-			return;
+-
+-		vao.attr = meshAttr;
+-		vao.attrCount = sizeof(meshAttr) / sizeof(meshAttr[0]);
+-		vao.vertSize = sizeof(MeshVertex);
+-		vao.vbo = VBO::gen();
+-		vao.ibo = IBO::gen();
+-
+-		GLMeta::vaoInit(vao);
+-		vaoReady = true;
+-	}
+-
+-	void fini()
+-	{
+-		if (!vaoReady)
+-			return;
+-
+-		GLMeta::vaoFini(vao);
+-		VBO::del(vao.vbo);
+-		IBO::del(vao.ibo);
+-		vaoReady = false;
+-	}
+-};
+-
+-Mesh3D::Mesh3D()
+-{
+-	p = new Mesh3DPrivate();
+-}
+-
+-Mesh3D::~Mesh3D()
+-{
+-	dispose();
+-}
+-
+-int Mesh3D::setVertices(const float *data, int count)
+-{
+-	guardDisposed();
+-
+-	if (count < 0)
+-		count = 0;
+-	if (count > MaxVertices)
+-		count = MaxVertices;
+-	count -= count % 3;
+-
+-	std::vector<MeshVertex> verts((size_t) count);
+-	for (int i = 0; i < count; ++i)
+-	{
+-		float *dst = &verts[i].x;
+-		for (int k = 0; k < VertexFloats; ++k)
+-		{
+-			float v = data[i * VertexFloats + k];
+-			dst[k] = m3dFinite(v) ? v : 0.0f;
+-		}
+-	}
+-
+-	std::vector<GLushort> index((size_t) count);
+-	for (int i = 0; i < count; ++i)
+-		index[i] = (GLushort) i;
+-
+-	p->ensureVAO();
+-
+-	GLMeta::vaoBind(p->vao);
+-	VBO::bind(p->vao.vbo);
+-	VBO::uploadData((GLsizeiptr) (count * sizeof(MeshVertex)), count ? &verts[0] : 0);
+-	IBO::bind(p->vao.ibo);
+-	IBO::uploadData((GLsizeiptr) (count * sizeof(GLushort)), count ? &index[0] : 0);
+-	GLMeta::vaoUnbind(p->vao);
+-
+-	p->vertexCount = count;
+-
+-	return count;
+-}
+-
+-int Mesh3D::getVertexCount() const
+-{
+-	guardDisposed();
+-	return p->vertexCount;
+-}
+-
+-int Mesh3D::addGroup(Bitmap *texture, int first, int count,
+-                     int wrapS, int wrapT, int alpha, bool smooth)
+-{
+-	guardDisposed();
+-
+-	if (texture)
+-		texture->ensureNonMega();
+-
+-	MeshGroup g;
+-	g.texture = texture;
+-	g.first = first < 0 ? 0 : first;
+-	g.count = count < 0 ? 0 : count;
+-	g.count -= g.count % 3;
+-	g.wrapS = clamp(wrapS, 0, 2);
+-	g.wrapT = clamp(wrapT, 0, 2);
++/*
++** mesh3d.cpp
++**
++** Textured, vertex coloured triangle lists drawn into a Bitmap with a
++** camera matrix and a depth buffer. Wrapping and filtering are done in the
++** fragment shader so non power of two pictures can repeat on GLES2 and the
++** texture state shared with the rest of the engine is never changed.
++** Opaque and blended groups whose picture size the GL can mipmap sample a
++** mipmapped copy instead (trilinear, anisotropic when offered), so far,
++** minified ground does not shimmer when the camera moves.
++** Blended groups are drawn premultiplied and the target is turned back to
++** straight alpha afterwards, so a half transparent picture on a cleared
++** Bitmap shows its own colour, not a darkened one, when a sprite draws it.
++*/
++
++#include "mesh3d.h"
++
++#include "sharedstate.h"
++#include "bitmap.h"
++#include "graphics.h"
++#include "etc-internal.h"
++#include "exception.h"
++#include "debugwriter.h"
++
++#include "gl-util.h"
++#include "gl-meta.h"
++#include "shader.h"
++#include "glstate.h"
++
++#include <SDL_video.h>
++
++#include <algorithm>
++#include <map>
++#include <math.h>
++#include <stdio.h>
++#include <stddef.h>
++#include <string.h>
++#include <vector>
++
++#ifndef GL_RENDERBUFFER
++#define GL_RENDERBUFFER 0x8D41
++#endif
++#ifndef GL_DEPTH_ATTACHMENT
++#define GL_DEPTH_ATTACHMENT 0x8D00
++#endif
++#ifndef GL_DEPTH_COMPONENT16
++#define GL_DEPTH_COMPONENT16 0x81A5
++#endif
++#ifndef GL_FRAMEBUFFER_COMPLETE
++#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
++#endif
++#ifndef GL_DEPTH_TEST
++#define GL_DEPTH_TEST 0x0B71
++#endif
++#ifndef GL_LEQUAL
++#define GL_LEQUAL 0x0203
++#endif
++#ifndef GL_DEPTH_BUFFER_BIT
++#define GL_DEPTH_BUFFER_BIT 0x00000100
++#endif
++#ifndef GL_LINEAR_MIPMAP_LINEAR
++#define GL_LINEAR_MIPMAP_LINEAR 0x2703
++#endif
++#ifndef GL_MIRRORED_REPEAT
++#define GL_MIRRORED_REPEAT 0x8370
++#endif
++#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
++#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
++#endif
++#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
++#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
++#endif
++
++#ifdef GLES2_HEADER
++#define M3D_CALL GL_APIENTRY
++#else
++#define M3D_CALL APIENTRY
++#endif
++
++namespace
++{
++
++struct DepthFuns
++{
++	void (M3D_CALL *GenRenderbuffers)(GLsizei, GLuint *);
++	void (M3D_CALL *DeleteRenderbuffers)(GLsizei, const GLuint *);
++	void (M3D_CALL *BindRenderbuffer)(GLenum, GLuint);
++	void (M3D_CALL *RenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei);
++	void (M3D_CALL *FramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
++	GLenum (M3D_CALL *CheckFramebufferStatus)(GLenum);
++	void (M3D_CALL *DepthFunc)(GLenum);
++	void (M3D_CALL *DepthMask)(GLboolean);
++
++	bool loaded;
++	bool ok;
++};
++
++DepthFuns df;
++
++void *getProc(const char *name)
++{
++	void *f = SDL_GL_GetProcAddress(name);
++	if (f)
++		return f;
++
++	std::string ext = std::string(name) + "EXT";
++	return SDL_GL_GetProcAddress(ext.c_str());
++}
++
++bool loadDepthFuns()
++{
++	if (df.loaded)
++		return df.ok;
++
++	df.loaded = true;
++
++#define M3D_LOAD(n) *(void **) &df.n = getProc("gl" #n)
++	M3D_LOAD(GenRenderbuffers);
++	M3D_LOAD(DeleteRenderbuffers);
++	M3D_LOAD(BindRenderbuffer);
++	M3D_LOAD(RenderbufferStorage);
++	M3D_LOAD(FramebufferRenderbuffer);
++	M3D_LOAD(CheckFramebufferStatus);
++	M3D_LOAD(DepthFunc);
++	M3D_LOAD(DepthMask);
++#undef M3D_LOAD
++
++	df.ok = df.GenRenderbuffers && df.DeleteRenderbuffers && df.BindRenderbuffer &&
++	        df.RenderbufferStorage && df.FramebufferRenderbuffer &&
++	        df.CheckFramebufferStatus && df.DepthFunc && df.DepthMask;
++
++	if (!df.ok)
++		Debug() << "Mesh3D: depth buffer functions missing";
++
++	return df.ok;
++}
++
++/* One depth buffer for every target; GLES2 needs it to match the target size */
++struct DepthBuffer
++{
++	GLuint id;
++	int w, h;
++} depthRB;
++
++bool bindDepth(int w, int h)
++{
++	if (depthRB.id && (depthRB.w != w || depthRB.h != h))
++	{
++		df.DeleteRenderbuffers(1, &depthRB.id);
++		depthRB.id = 0;
++	}
++
++	if (!depthRB.id)
++	{
++		df.GenRenderbuffers(1, &depthRB.id);
++		df.BindRenderbuffer(GL_RENDERBUFFER, depthRB.id);
++		df.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
++		df.BindRenderbuffer(GL_RENDERBUFFER, 0);
++		depthRB.w = w;
++		depthRB.h = h;
++	}
++
++	df.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRB.id);
++
++	if (df.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
++	{
++		df.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
++		return false;
++	}
++
++	return true;
++}
++
++void unbindDepth()
++{
++	df.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
++}
++
++struct MipFuns
++{
++	void (M3D_CALL *GenerateMipmap)(GLenum);
++	void (M3D_CALL *TexParameterf)(GLenum, GLenum, GLfloat);
++	void (M3D_CALL *GetFloatv)(GLenum, GLfloat *);
++
++	bool loaded;
++	bool ok;
++	bool npot;
++	float aniso;
++};
++
++MipFuns mf;
++
++bool loadMipFuns()
++{
++	if (mf.loaded)
++		return mf.ok;
++
++	mf.loaded = true;
++	*(void **) &mf.GenerateMipmap = getProc("glGenerateMipmap");
++	*(void **) &mf.TexParameterf = getProc("glTexParameterf");
++	*(void **) &mf.GetFloatv = getProc("glGetFloatv");
++	mf.ok = mf.GenerateMipmap != 0;
++
++	/* GLES2 mipmaps only power of two pictures unless the GL says otherwise */
++	int esMajor = 0;
++	const char *ver = (const char *) gl.GetString(GL_VERSION);
++	if (ver)
++	{
++		const char *es = strstr(ver, "OpenGL ES ");
++		if (es)
++			sscanf(es + 10, "%d", &esMajor);
++	}
++	mf.npot = !gl.glsles || esMajor >= 3 || SDL_GL_ExtensionSupported("GL_OES_texture_npot");
++
++	mf.aniso = 0.f;
++	if (mf.TexParameterf && mf.GetFloatv && SDL_GL_ExtensionSupported("GL_EXT_texture_filter_anisotropic"))
++	{
++		GLfloat m = 0.f;
++		mf.GetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &m);
++		mf.aniso = std::min(m, 4.0f);
++	}
++
++	if (!mf.ok)
++		Debug() << "Mesh3D: glGenerateMipmap missing, no mipmaps";
++
++	return mf.ok;
++}
++
++/* Mipmapped copy of one picture, refreshed when the picture changes, freed with it */
++struct MipTex
++{
++	TEX::ID tex;
++	bool dirty;
++	sigslot::connection mod, gone;
++};
++
++std::map<Bitmap *, MipTex *> mips;
++
++bool isPot(int v)
++{
++	return v > 0 && (v & (v - 1)) == 0;
++}
++
++void dropMip(Bitmap *b)
++{
++	std::map<Bitmap *, MipTex *>::iterator it = mips.find(b);
++	if (it == mips.end())
++		return;
++
++	MipTex *m = it->second;
++	m->mod.disconnect();
++	m->gone.disconnect();
++	TEX::del(m->tex);
++	delete m;
++	mips.erase(it);
++}
++
++/* Bring the copy up to date (binds framebuffers: call before binding the target) */
++MipTex *prepareMip(Bitmap *b)
++{
++	if (!loadMipFuns())
++		return 0;
++
++	const TEXFBO &src = b->getGLTypes();
++	if (src.width <= 0 || src.height <= 0)
++		return 0;
++	if (!mf.npot && (!isPot(src.width) || !isPot(src.height)))
++		return 0;
++
++	MipTex *m;
++	std::map<Bitmap *, MipTex *>::iterator it = mips.find(b);
++	if (it != mips.end())
++	{
++		m = it->second;
++	}
++	else
++	{
++		m = new MipTex();
++		m->tex = TEX::gen();
++		m->dirty = true;
++		TEX::bind(m->tex);
++		TEX::allocEmpty(src.width, src.height);
++		m->mod = b->modified.connect([m]() { m->dirty = true; });
++		m->gone = b->wasDisposed.connect([b]() { dropMip(b); });
++		mips[b] = m;
++	}
++
++	if (m->dirty)
++	{
++		FBO::bind(src.fbo);
++		TEX::bind(m->tex);
++		gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, src.width, src.height);
++		mf.GenerateMipmap(GL_TEXTURE_2D);
++		m->dirty = false;
++	}
++
++	return m;
++}
++
++GLint wrapMode(int w)
++{
++	return w == 1 ? GL_REPEAT : w == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE;
++}
++
++const char meshVert[] =
++"uniform mat4 mvp;\n"
++"uniform vec4 eyeFade;\n"
++"uniform vec2 fadeRange;\n"
++"attribute vec3 position;\n"
++"attribute vec2 texCoord;\n"
++"attribute vec4 color;\n"
++"varying highp vec2 v_uv;\n"
++"varying lowp vec4 v_color;\n"
++"void main()\n"
++"{\n"
++"	vec4 p = mvp * vec4(position, 1.0);\n"
++"	p.y = -p.y;\n"
++"	gl_Position = p;\n"
++"	v_uv = texCoord;\n"
++"	float k = smoothstep(fadeRange.x, fadeRange.y, distance(position, eyeFade.xyz));\n"
++"	v_color = vec4(color.rgb, color.a * mix(1.0, k, eyeFade.w));\n"
++"}\n";
++
++const char meshFrag[] =
++"#if defined(GLSLES) && !defined(GL_FRAGMENT_PRECISION_HIGH)\n"
++"#define HP mediump\n"
++"#else\n"
++"#define HP highp\n"
++"#endif\n"
++"uniform sampler2D texture;\n"
++"uniform HP vec2 texSize;\n"
++"uniform vec2 wrap;\n"
++"uniform float useTex;\n"
++"uniform float smoothTex;\n"
++"uniform float hwTex;\n"
++"uniform float alphaMode;\n"
++"uniform vec4 tint;\n"
++"uniform vec3 addColor;\n"
++"varying HP vec2 v_uv;\n"
++"varying lowp vec4 v_color;\n"
++"HP float wrapTexel(HP float i, HP float n, float m)\n"
++"{\n"
++"	if (m < 0.5) return clamp(i, 0.0, n - 1.0);\n"
++"	if (m < 1.5) return i - n * floor(i / n);\n"
++"	HP float p = 2.0 * n;\n"
++"	HP float j = i - p * floor(i / p);\n"
++"	return j < n ? j : p - 1.0 - j;\n"
++"}\n"
++"vec4 texel(HP vec2 i)\n"
++"{\n"
++"	HP vec2 j = vec2(wrapTexel(i.x, texSize.x, wrap.x), wrapTexel(i.y, texSize.y, wrap.y));\n"
++"	return texture2D(texture, (j + 0.5) / texSize);\n"
++"}\n"
++"void main()\n"
++"{\n"
++"	vec4 c = v_color;\n"
++"	if (useTex > 0.5)\n"
++"	{\n"
++"		HP vec2 p = v_uv * texSize;\n"
++"		vec4 t;\n"
++"		if (hwTex > 0.5)\n"
++"			t = texture2D(texture, v_uv);\n"
++"		else if (smoothTex > 0.5)\n"
++"		{\n"
++"			HP vec2 q = p - 0.5;\n"
++"			HP vec2 i0 = floor(q);\n"
++"			vec2 f = q - i0;\n"
++"			t = mix(mix(texel(i0), texel(i0 + vec2(1.0, 0.0)), f.x),\n"
++"			        mix(texel(i0 + vec2(0.0, 1.0)), texel(i0 + vec2(1.0, 1.0)), f.x), f.y);\n"
++"		}\n"
++"		else\n"
++"			t = texel(floor(p));\n"
++"		c *= t;\n"
++"	}\n"
++"	if (alphaMode < 0.5)\n"
++"		c.a = 1.0;\n"
++"	else if (alphaMode < 1.5)\n"
++"	{\n"
++"		if (c.a < 0.5) discard;\n"
++"		c.a = 1.0;\n"
++"	}\n"
++"	c.rgb = c.rgb * tint.rgb + addColor;\n"
++"	c.a *= tint.a;\n"
++"	gl_FragColor = c;\n"
++"}\n";
++
++class MeshShader : public Shader
++{
++public:
++	MeshShader()
++	{
++		Shader::init((const unsigned char *) meshVert, sizeof(meshVert) - 1,
++		             (const unsigned char *) meshFrag, sizeof(meshFrag) - 1,
++		             "mesh3d", "mesh3d", "Mesh3DShader");
++
++		u_mvp = gl.GetUniformLocation(program, "mvp");
++		u_texSize = gl.GetUniformLocation(program, "texSize");
++		u_wrap = gl.GetUniformLocation(program, "wrap");
++		u_useTex = gl.GetUniformLocation(program, "useTex");
++		u_smooth = gl.GetUniformLocation(program, "smoothTex");
++		u_hw = gl.GetUniformLocation(program, "hwTex");
++		u_alpha = gl.GetUniformLocation(program, "alphaMode");
++		u_tint = gl.GetUniformLocation(program, "tint");
++		u_add = gl.GetUniformLocation(program, "addColor");
++		u_tex = gl.GetUniformLocation(program, "texture");
++		u_eyeFade = gl.GetUniformLocation(program, "eyeFade");
++		u_fadeRange = gl.GetUniformLocation(program, "fadeRange");
++	}
++
++	GLint u_mvp, u_texSize, u_wrap, u_useTex, u_smooth, u_hw, u_alpha, u_tint, u_add, u_tex;
++	GLint u_eyeFade, u_fadeRange;
++};
++
++MeshShader *meshShader;
++bool meshShaderFailed;
++
++MeshShader *getMeshShader()
++{
++	if (meshShader || meshShaderFailed)
++		return meshShader;
++
++	if (!loadDepthFuns())
++	{
++		meshShaderFailed = true;
++		return 0;
++	}
++
++	try {
++		meshShader = new MeshShader();
++	} catch (const Exception &e) {
++		meshShaderFailed = true;
++		Debug() << "Mesh3D shader unavailable:" << e.msg;
++	}
++
++	return meshShader;
++}
++
++struct MeshVertex
++{
++	float x, y, z, u, v, r, g, b, a;
++};
++
++const VertexAttribute meshAttr[] =
++{
++	{ Shader::Position, 3, GL_FLOAT, (GLvoid *) offsetof(MeshVertex, x) },
++	{ Shader::TexCoord, 2, GL_FLOAT, (GLvoid *) offsetof(MeshVertex, u) },
++	{ Shader::Color,    4, GL_FLOAT, (GLvoid *) offsetof(MeshVertex, r) },
++};
++
++bool m3dFinite(float v)
++{
++	return v == v && v - v == 0.0f;
++}
++
++const char unpremulFrag[] =
++"#if defined(GLSLES) && !defined(GL_FRAGMENT_PRECISION_HIGH)\n"
++"#define HP mediump\n"
++"#else\n"
++"#define HP highp\n"
++"#endif\n"
++"uniform sampler2D texture;\n"
++"varying HP vec2 v_uv;\n"
++"void main()\n"
++"{\n"
++"	vec4 c = texture2D(texture, v_uv);\n"
++"	gl_FragColor = c.a > 0.0 ? vec4(min(c.rgb / c.a, 1.0), c.a) : vec4(0.0);\n"
++"}\n";
++
++class UnpremulShader : public Shader
++{
++public:
++	UnpremulShader()
++	{
++		Shader::init((const unsigned char *) meshVert, sizeof(meshVert) - 1,
++		             (const unsigned char *) unpremulFrag, sizeof(unpremulFrag) - 1,
++		             "mesh3d", "mesh3d_unpremul", "Mesh3DUnpremulShader");
++
++		u_mvp = gl.GetUniformLocation(program, "mvp");
++		u_tex = gl.GetUniformLocation(program, "texture");
++	}
++
++	GLint u_mvp, u_tex;
++};
++
++UnpremulShader *unpremulShader;
++bool unpremulFailed;
++
++UnpremulShader *getUnpremulShader()
++{
++	if (unpremulShader || unpremulFailed)
++		return unpremulShader;
++
++	try {
++		unpremulShader = new UnpremulShader();
++	} catch (const Exception &e) {
++		unpremulFailed = true;
++		Debug() << "Mesh3D unpremultiply shader unavailable:" << e.msg;
++	}
++
++	return unpremulShader;
++}
++
++const float identityMat[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
++
++/* Whole-target quad for the alpha passes; its texture coordinates cover w x h of a texW x texH copy */
++struct PassQuad
++{
++	GLMeta::VAO vao;
++	bool ready;
++} passQuad;
++
++void drawPassQuad(float su, float sv)
++{
++	if (!passQuad.ready)
++	{
++		passQuad.vao.attr = meshAttr;
++		passQuad.vao.attrCount = sizeof(meshAttr) / sizeof(meshAttr[0]);
++		passQuad.vao.vertSize = sizeof(MeshVertex);
++		passQuad.vao.vbo = VBO::gen();
++		passQuad.vao.ibo = IBO::gen();
++		GLMeta::vaoInit(passQuad.vao);
++		passQuad.ready = true;
++	}
++
++	/* the mesh vertex shader flips y, so v runs from 1 at y = -1 to 0 at y = 1 */
++	const MeshVertex v[4] =
++	{
++		{ -1, -1, 0, 0,  sv, 1, 1, 1, 1 },
++		{  1, -1, 0, su, sv, 1, 1, 1, 1 },
++		{ -1,  1, 0, 0,  0,  1, 1, 1, 1 },
++		{  1,  1, 0, su, 0,  1, 1, 1, 1 },
++	};
++	const GLushort idx[6] = { 0, 1, 2, 2, 1, 3 };
++
++	GLMeta::vaoBind(passQuad.vao);
++	VBO::bind(passQuad.vao.vbo);
++	VBO::uploadData(sizeof(v), v);
++	IBO::bind(passQuad.vao.ibo);
++	IBO::uploadData(sizeof(idx), idx);
++	gl.DrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
++	GLMeta::vaoUnbind(passQuad.vao);
++}
++
++/* Bound target: rgb *= a in place, so straight content can take premultiplied blending */
++void premultiplyTarget(MeshShader *shader)
++{
++	shader->bind();
++	gl.UniformMatrix4fv(shader->u_mvp, 1, GL_FALSE, identityMat);
++	gl.Uniform1f(shader->u_useTex, 0.0f);
++	gl.Uniform1f(shader->u_alpha, 2.0f);
++	gl.Uniform4f(shader->u_tint, 1, 1, 1, 1);
++	gl.Uniform3f(shader->u_add, 0, 0, 0);
++
++	glState.blend.set(true);
++	gl.BlendEquation(GL_FUNC_ADD);
++	gl.BlendFuncSeparate(GL_ZERO, GL_DST_ALPHA, GL_ZERO, GL_ONE);
++	drawPassQuad(1, 1);
++	glState.blendMode.refresh();
++}
++
++/* Copy of the target the unpremultiply pass reads; grows, never shrinks */
++struct CopyTex
++{
++	TEX::ID tex;
++	int w, h;
++} copyTex;
++
++/* Bound target: rgb /= a (a = 0 gives 0), back to the straight alpha sprites expect */
++void unpremultiplyTarget(int w, int h)
++{
++	UnpremulShader *shader = getUnpremulShader();
++	if (!shader)
++		return;
++
++	if (copyTex.w < w || copyTex.h < h)
++	{
++		if (copyTex.w == 0)
++			copyTex.tex = TEX::gen();
++		copyTex.w = std::max(copyTex.w, w);
++		copyTex.h = std::max(copyTex.h, h);
++		TEX::bind(copyTex.tex);
++		TEX::allocEmpty(copyTex.w, copyTex.h);
++		TEX::setRepeat(false);
++		TEX::setSmooth(false);
++	}
++
++	TEX::bind(copyTex.tex);
++	gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
++
++	shader->bind();
++	gl.UniformMatrix4fv(shader->u_mvp, 1, GL_FALSE, identityMat);
++	gl.Uniform1i(shader->u_tex, 0);
++
++	glState.blend.set(false);
++	drawPassQuad((float) w / copyTex.w, (float) h / copyTex.h);
++}
++
++} // namespace
++
++struct MeshGroup
++{
++	Bitmap *texture;
++	int first, count;
++	int wrapS, wrapT, alpha;
++	bool smooth;
++	bool visible;
++};
++
++struct Mesh3DPrivate
++{
++	GLMeta::VAO vao;
++	bool vaoReady;
++	int vertexCount;
++	std::vector<MeshGroup> groups;
++	float eyeFade[5];
++	bool eyeFadeOn;
++
++	Mesh3DPrivate()
++	    : vaoReady(false),
++	      vertexCount(0),
++	      eyeFadeOn(false)
++	{}
++
++	void ensureVAO()
++	{
++		if (vaoReady)
++			return;
++
++		vao.attr = meshAttr;
++		vao.attrCount = sizeof(meshAttr) / sizeof(meshAttr[0]);
++		vao.vertSize = sizeof(MeshVertex);
++		vao.vbo = VBO::gen();
++		vao.ibo = IBO::gen();
++
++		GLMeta::vaoInit(vao);
++		vaoReady = true;
++	}
++
++	void fini()
++	{
++		if (!vaoReady)
++			return;
++
++		GLMeta::vaoFini(vao);
++		VBO::del(vao.vbo);
++		IBO::del(vao.ibo);
++		vaoReady = false;
++	}
++};
++
++Mesh3D::Mesh3D()
++{
++	p = new Mesh3DPrivate();
++}
++
++Mesh3D::~Mesh3D()
++{
++	dispose();
++}
++
++int Mesh3D::setVertices(const float *data, int count)
++{
++	guardDisposed();
++
++	if (count < 0)
++		count = 0;
++	if (count > MaxVertices)
++		count = MaxVertices;
++	count -= count % 3;
++
++	std::vector<MeshVertex> verts((size_t) count);
++	for (int i = 0; i < count; ++i)
++	{
++		float *dst = &verts[i].x;
++		for (int k = 0; k < VertexFloats; ++k)
++		{
++			float v = data[i * VertexFloats + k];
++			dst[k] = m3dFinite(v) ? v : 0.0f;
++		}
++	}
++
++	std::vector<GLushort> index((size_t) count);
++	for (int i = 0; i < count; ++i)
++		index[i] = (GLushort) i;
++
++	p->ensureVAO();
++
++	GLMeta::vaoBind(p->vao);
++	VBO::bind(p->vao.vbo);
++	VBO::uploadData((GLsizeiptr) (count * sizeof(MeshVertex)), count ? &verts[0] : 0);
++	IBO::bind(p->vao.ibo);
++	IBO::uploadData((GLsizeiptr) (count * sizeof(GLushort)), count ? &index[0] : 0);
++	GLMeta::vaoUnbind(p->vao);
++
++	p->vertexCount = count;
++
++	return count;
++}
++
++int Mesh3D::getVertexCount() const
++{
++	guardDisposed();
++	return p->vertexCount;
++}
++
++int Mesh3D::addGroup(Bitmap *texture, int first, int count,
++                     int wrapS, int wrapT, int alpha, bool smooth)
++{
++	guardDisposed();
++
++	if (texture)
++		texture->ensureNonMega();
++
++	MeshGroup g;
++	g.texture = texture;
++	g.first = first < 0 ? 0 : first;
++	g.count = count < 0 ? 0 : count;
++	g.count -= g.count % 3;
++	g.wrapS = clamp(wrapS, 0, 2);
++	g.wrapT = clamp(wrapT, 0, 2);
+ 	g.alpha = clamp(alpha, 0, 4);
+-	g.smooth = smooth;
+-	g.visible = true;
+-
+-	p->groups.push_back(g);
+-
+-	return (int) p->groups.size() - 1;
+-}
+-
+-void Mesh3D::clearGroups()
+-{
+-	guardDisposed();
+-	p->groups.clear();
+-}
+-
+-int Mesh3D::getGroupCount() const
+-{
+-	guardDisposed();
+-	return (int) p->groups.size();
+-}
+-
+-void Mesh3D::setGroupVisible(int index, bool visible)
+-{
+-	guardDisposed();
+-
+-	if (index >= 0 && index < (int) p->groups.size())
+-		p->groups[index].visible = visible;
+-}
+-
+-void Mesh3D::setEyeFade(const float *v)
+-{
+-	guardDisposed();
+-
+-	p->eyeFadeOn = v && v[4] > v[3];
+-	if (p->eyeFadeOn)
+-		memcpy(p->eyeFade, v, sizeof(p->eyeFade));
+-}
+-
+-void Mesh3D::render(Bitmap *target, const float *mvp,
+-                    const float *clearColor, const float *tint, const float *add,
+-                    bool keepDepth)
+-{
+-	guardDisposed();
+-
+-	if (!target || target->isDisposed())
+-		return;
+-
+-	target->ensureNonMega();
+-
+-	MeshShader *shader = getMeshShader();
+-	if (!shader)
+-		return;
+-
+-	TEXFBO &dst = target->getGLTypes();
+-	const int w = dst.width;
+-	const int h = dst.height;
+-
+-	if (w <= 0 || h <= 0)
+-		return;
+-
+-	/* mipmapped copies for opaque and blended groups (cutout keeps its exact alpha edge) */
+-	std::vector<MipTex *> mip(p->groups.size(), (MipTex *) 0);
+-	for (size_t i = 0; i < p->groups.size(); ++i)
+-	{
+-		const MeshGroup &g = p->groups[i];
+-		if (g.visible && g.count > 0 && g.alpha != AlphaCutout &&
+-		    g.texture && !g.texture->isDisposed() && g.texture != target)
+-			mip[i] = prepareMip(g.texture);
+-	}
+-
+-	FBO::bind(dst.fbo);
+-
+-	if (!bindDepth(w, h))
+-	{
+-		Debug() << "Mesh3D: target framebuffer incomplete with depth";
+-		return;
+-	}
+-
+-	glState.viewport.pushSet(IntRect(0, 0, w, h));
+-	glState.scissorTest.pushSet(false);
+-	glState.blend.pushSet(false);
+-	glState.blendMode.pushSet(BlendNormal);
+-
+-	/* Blended groups are drawn premultiplied (BlendNormal scales the source by its alpha but
+-	 * not the target), then the target is turned back to straight alpha */
+-	bool blendGroups = false;
+-	if (p->vaoReady && p->vertexCount > 0)
+-		for (size_t i = 0; i < p->groups.size(); ++i)
+-		{
+-			const MeshGroup &g = p->groups[i];
+-			if (g.visible && g.count > 0 && g.first < p->vertexCount && g.alpha == AlphaBlend)
+-			{
+-				blendGroups = true;
+-				break;
+-			}
+-		}
+-
+-	df.DepthMask(GL_TRUE);
+-
+-	if (clearColor)
+-	{
+-		const float k = blendGroups ? clearColor[3] : 1.0f;
+-		glState.clearColor.pushSet(Vec4(clearColor[0] * k, clearColor[1] * k, clearColor[2] * k, clearColor[3]));
+-		gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+-		glState.clearColor.pop();
+-	}
+-	else
+-	{
+-		if (!keepDepth)
+-			gl.Clear(GL_DEPTH_BUFFER_BIT);
+-		if (blendGroups)
+-			premultiplyTarget(shader);
+-	}
+-
+-	gl.Enable(GL_DEPTH_TEST);
+-	df.DepthFunc(GL_LEQUAL);
+-
+-	shader->bind();
+-	gl.UniformMatrix4fv(shader->u_mvp, 1, GL_FALSE, mvp);
+-	gl.Uniform1i(shader->u_tex, 0);
+-	gl.Uniform4f(shader->u_tint, tint[0], tint[1], tint[2], tint[3]);
+-	gl.Uniform3f(shader->u_add, add[0], add[1], add[2]);
+-	if (p->eyeFadeOn)
+-	{
+-		gl.Uniform4f(shader->u_eyeFade, p->eyeFade[0], p->eyeFade[1], p->eyeFade[2], 1.0f);
+-		gl.Uniform2f(shader->u_fadeRange, p->eyeFade[3], p->eyeFade[4]);
+-	}
+-	else
+-	{
+-		gl.Uniform4f(shader->u_eyeFade, 0, 0, 0, 0);
+-		gl.Uniform2f(shader->u_fadeRange, 0, 1);
+-	}
+-
+-	gl.ActiveTexture(GL_TEXTURE0);
+-
+-	if (p->vaoReady && p->vertexCount > 0)
+-	{
+-		GLMeta::vaoBind(p->vao);
+-
+-		for (size_t i = 0; i < p->groups.size(); ++i)
+-		{
+-			const MeshGroup &g = p->groups[i];
+-
+-			if (!g.visible || g.count == 0 || g.first >= p->vertexCount)
+-				continue;
+-
+-			const int count = std::min(g.count, p->vertexCount - g.first);
+-			const bool hasTex = g.texture && !g.texture->isDisposed();
+-
+-			const bool hw = hasTex && mip[i];
+-
+-			if (hw)
+-			{
+-				TEXFBO &src = g.texture->getGLTypes();
+-				TEX::bind(mip[i]->tex);
+-				gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapMode(g.wrapS));
+-				gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapMode(g.wrapT));
+-				gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+-				gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, g.smooth ? GL_LINEAR : GL_NEAREST);
+-				if (mf.aniso > 1.f)
+-					mf.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, mf.aniso);
+-				gl.Uniform2f(shader->u_texSize, (float) src.width, (float) src.height);
+-			}
+-			else if (hasTex)
+-			{
+-				TEXFBO &src = g.texture->getGLTypes();
+-				TEX::bind(src.tex);
+-				gl.Uniform2f(shader->u_texSize, (float) src.width, (float) src.height);
+-			}
+-
+-			gl.Uniform1f(shader->u_hw, hw ? 1.0f : 0.0f);
+-
+-			gl.Uniform1f(shader->u_useTex, hasTex ? 1.0f : 0.0f);
+-			gl.Uniform2f(shader->u_wrap, (float) g.wrapS, (float) g.wrapT);
+-			gl.Uniform1f(shader->u_smooth, g.smooth ? 1.0f : 0.0f);
+-			gl.Uniform1f(shader->u_alpha, (float) g.alpha);
+-
+-			if (g.alpha >= AlphaBlend)
+-			{
+-				glState.blend.set(true);
++	g.smooth = smooth;
++	g.visible = true;
++
++	p->groups.push_back(g);
++
++	return (int) p->groups.size() - 1;
++}
++
++void Mesh3D::clearGroups()
++{
++	guardDisposed();
++	p->groups.clear();
++}
++
++int Mesh3D::getGroupCount() const
++{
++	guardDisposed();
++	return (int) p->groups.size();
++}
++
++void Mesh3D::setGroupVisible(int index, bool visible)
++{
++	guardDisposed();
++
++	if (index >= 0 && index < (int) p->groups.size())
++		p->groups[index].visible = visible;
++}
++
++void Mesh3D::setEyeFade(const float *v)
++{
++	guardDisposed();
++
++	p->eyeFadeOn = v && v[4] > v[3];
++	if (p->eyeFadeOn)
++		memcpy(p->eyeFade, v, sizeof(p->eyeFade));
++}
++
++void Mesh3D::render(Bitmap *target, const float *mvp,
++                    const float *clearColor, const float *tint, const float *add,
++                    bool keepDepth)
++{
++	guardDisposed();
++
++	if (!target || target->isDisposed())
++		return;
++
++	target->ensureNonMega();
++
++	MeshShader *shader = getMeshShader();
++	if (!shader)
++		return;
++
++	Bitmap *canvas = target->renderTwin(shState->graphics().renderScale());
++	TEXFBO &dst = canvas->getGLTypes();
++	const int w = dst.width;
++	const int h = dst.height;
++
++	if (w <= 0 || h <= 0)
++		return;
++
++	/* mipmapped copies for opaque and blended groups (cutout keeps its exact alpha edge) */
++	std::vector<MipTex *> mip(p->groups.size(), (MipTex *) 0);
++	for (size_t i = 0; i < p->groups.size(); ++i)
++	{
++		const MeshGroup &g = p->groups[i];
++		if (g.visible && g.count > 0 && g.alpha != AlphaCutout &&
++		    g.texture && !g.texture->isDisposed() && g.texture != target && !g.texture->hasHires())
++			mip[i] = prepareMip(g.texture);
++	}
++
++	FBO::bind(dst.fbo);
++
++	if (!bindDepth(w, h))
++	{
++		Debug() << "Mesh3D: target framebuffer incomplete with depth";
++		return;
++	}
++
++	glState.viewport.pushSet(IntRect(0, 0, w, h));
++	glState.scissorTest.pushSet(false);
++	glState.blend.pushSet(false);
++	glState.blendMode.pushSet(BlendNormal);
++
++	/* Blended groups are drawn premultiplied (BlendNormal scales the source by its alpha but
++	 * not the target), then the target is turned back to straight alpha */
++	bool blendGroups = false;
++	if (p->vaoReady && p->vertexCount > 0)
++		for (size_t i = 0; i < p->groups.size(); ++i)
++		{
++			const MeshGroup &g = p->groups[i];
++			if (g.visible && g.count > 0 && g.first < p->vertexCount && g.alpha == AlphaBlend)
++			{
++				blendGroups = true;
++				break;
++			}
++		}
++
++	df.DepthMask(GL_TRUE);
++
++	if (clearColor)
++	{
++		const float k = blendGroups ? clearColor[3] : 1.0f;
++		glState.clearColor.pushSet(Vec4(clearColor[0] * k, clearColor[1] * k, clearColor[2] * k, clearColor[3]));
++		gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++		glState.clearColor.pop();
++	}
++	else
++	{
++		if (!keepDepth)
++			gl.Clear(GL_DEPTH_BUFFER_BIT);
++		if (blendGroups)
++			premultiplyTarget(shader);
++	}
++
++	gl.Enable(GL_DEPTH_TEST);
++	df.DepthFunc(GL_LEQUAL);
++
++	shader->bind();
++	gl.UniformMatrix4fv(shader->u_mvp, 1, GL_FALSE, mvp);
++	gl.Uniform1i(shader->u_tex, 0);
++	gl.Uniform4f(shader->u_tint, tint[0], tint[1], tint[2], tint[3]);
++	gl.Uniform3f(shader->u_add, add[0], add[1], add[2]);
++	if (p->eyeFadeOn)
++	{
++		gl.Uniform4f(shader->u_eyeFade, p->eyeFade[0], p->eyeFade[1], p->eyeFade[2], 1.0f);
++		gl.Uniform2f(shader->u_fadeRange, p->eyeFade[3], p->eyeFade[4]);
++	}
++	else
++	{
++		gl.Uniform4f(shader->u_eyeFade, 0, 0, 0, 0);
++		gl.Uniform2f(shader->u_fadeRange, 0, 1);
++	}
++
++	gl.ActiveTexture(GL_TEXTURE0);
++
++	if (p->vaoReady && p->vertexCount > 0)
++	{
++		GLMeta::vaoBind(p->vao);
++
++		for (size_t i = 0; i < p->groups.size(); ++i)
++		{
++			const MeshGroup &g = p->groups[i];
++
++			if (!g.visible || g.count == 0 || g.first >= p->vertexCount)
++				continue;
++
++			const int count = std::min(g.count, p->vertexCount - g.first);
++			const bool hasTex = g.texture && !g.texture->isDisposed();
++
++			const bool hw = hasTex && mip[i];
++
++			if (hw)
++			{
++				TEXFBO &src = g.texture->getGLTypes();
++				TEX::bind(mip[i]->tex);
++				gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapMode(g.wrapS));
++				gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapMode(g.wrapT));
++				gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
++				gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, g.smooth ? GL_LINEAR : GL_NEAREST);
++				if (mf.aniso > 1.f)
++					mf.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, mf.aniso);
++				gl.Uniform2f(shader->u_texSize, (float) src.width, (float) src.height);
++			}
++			else if (hasTex)
++			{
++				TEXFBO &src = g.texture->shownGLTypes();
++				TEX::bind(src.tex);
++				gl.Uniform2f(shader->u_texSize, (float) src.width, (float) src.height);
++			}
++
++			gl.Uniform1f(shader->u_hw, hw ? 1.0f : 0.0f);
++
++			gl.Uniform1f(shader->u_useTex, hasTex ? 1.0f : 0.0f);
++			gl.Uniform2f(shader->u_wrap, (float) g.wrapS, (float) g.wrapT);
++			gl.Uniform1f(shader->u_smooth, g.smooth ? 1.0f : 0.0f);
++			gl.Uniform1f(shader->u_alpha, (float) g.alpha);
++
++			if (g.alpha >= AlphaBlend)
++			{
++				glState.blend.set(true);
+ 				glState.blendMode.set(g.alpha == AlphaAdd ? BlendAddition :
+ 				                      g.alpha == AlphaSub ? BlendSubstraction : BlendNormal);
+-				df.DepthMask(GL_FALSE);
+-			}
+-			else
+-			{
+-				glState.blend.set(false);
+-				df.DepthMask(GL_TRUE);
+-			}
+-
+-			gl.DrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT,
+-			                (const GLvoid *) (g.first * sizeof(GLushort)));
+-		}
+-
+-		GLMeta::vaoUnbind(p->vao);
+-	}
+-
+-	df.DepthMask(GL_TRUE);
+-	gl.Disable(GL_DEPTH_TEST);
+-
+-	if (blendGroups)
+-		unpremultiplyTarget(w, h);
+-
+-	unbindDepth();
+-
+-	glState.blendMode.pop();
+-	glState.blend.pop();
+-	glState.scissorTest.pop();
+-	glState.viewport.pop();
+-
+-	target->gpuDrawn();
+-}
+-
+-bool Mesh3D::available()
+-{
+-	return getMeshShader() != 0;
+-}
+-
+-void Mesh3D::cameraMatrix(const float *eye, const float *target, float fovY,
+-                          float aspect, float zNear, float zFar, float *out)
+-{
+-	float f[3] = { target[0] - eye[0], target[1] - eye[1], target[2] - eye[2] };
+-	float fl = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+-	if (fl < 1e-6f)
+-		fl = 1e-6f;
+-	for (int i = 0; i < 3; ++i)
+-		f[i] /= fl;
+-
+-	/* s = f x up, up = (0, 1, 0) */
+-	float s[3] = { -f[2], 0.0f, f[0] };
+-	float sl = sqrtf(s[0] * s[0] + s[2] * s[2]);
+-	if (sl < 1e-6f)
+-	{
+-		s[0] = 1.0f; s[2] = 0.0f; sl = 1.0f;
+-	}
+-	s[0] /= sl; s[2] /= sl;
+-
+-	/* u = s x f */
+-	float u[3] = { s[1] * f[2] - s[2] * f[1],
+-	               s[2] * f[0] - s[0] * f[2],
+-	               s[0] * f[1] - s[1] * f[0] };
+-
+-	float view[16] = {
+-		s[0], u[0], -f[0], 0,
+-		s[1], u[1], -f[1], 0,
+-		s[2], u[2], -f[2], 0,
+-		-(s[0] * eye[0] + s[1] * eye[1] + s[2] * eye[2]),
+-		-(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]),
+-		 (f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2]), 1
+-	};
+-
+-	if (aspect <= 0.0f)
+-		aspect = 1.0f;
+-	if (zNear <= 0.0f)
+-		zNear = 0.01f;
+-	if (zFar <= zNear)
+-		zFar = zNear + 1.0f;
+-
+-	const float t = 1.0f / tanf(fovY * 0.5f * 3.14159265358979f / 180.0f);
+-	float proj[16] = {
+-		t / aspect, 0, 0, 0,
+-		0, t, 0, 0,
+-		0, 0, (zFar + zNear) / (zNear - zFar), -1,
+-		0, 0, (2.0f * zFar * zNear) / (zNear - zFar), 0
+-	};
+-
+-	for (int c = 0; c < 4; ++c)
+-		for (int r = 0; r < 4; ++r)
+-		{
+-			float v = 0.0f;
+-			for (int k = 0; k < 4; ++k)
+-				v += proj[k * 4 + r] * view[c * 4 + k];
+-			out[c * 4 + r] = v;
+-		}
+-}
+-
+-void Mesh3D::modelMatrix(const float *mvp, float tx, float ty, float tz,
+-                         float s, float rotYDeg, float *out)
+-{
+-	const float a = rotYDeg * 3.14159265358979f / 180.0f;
+-	const float c = cosf(a) * s, sn = sinf(a) * s;
+-	const float model[16] = {
+-		c,  0, -sn, 0,
+-		0,  s,  0,  0,
+-		sn, 0,  c,  0,
+-		tx, ty, tz, 1
+-	};
+-
+-	for (int col = 0; col < 4; ++col)
+-		for (int r = 0; r < 4; ++r)
+-		{
+-			float v = 0.0f;
+-			for (int k = 0; k < 4; ++k)
+-				v += mvp[k * 4 + r] * model[col * 4 + k];
+-			out[col * 4 + r] = v;
+-		}
+-}
+-
+-static bool projectClip(const float *m, float x, float y, float z,
+-                        int width, int height, float *sx, float *sy, float *depth)
+-{
+-	float cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+-	float cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+-	float cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+-	float cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+-
+-	if (cw <= 1e-6f)
+-		return false;
+-
+-	*sx = (cx / cw * 0.5f + 0.5f) * width;
+-	*sy = (0.5f - cy / cw * 0.5f) * height;
+-	*depth = cz / cw * 0.5f + 0.5f;
+-
+-	return true;
+-}
+-
+-bool Mesh3D::project(const float *mvp, float x, float y, float z,
+-                     int width, int height, float *out)
+-{
+-	float sx, sy, d, ux, uy, ud;
+-
+-	if (!projectClip(mvp, x, y, z, width, height, &sx, &sy, &d))
+-		return false;
+-
+-	out[0] = sx;
+-	out[1] = sy;
+-	out[2] = d;
+-	out[3] = 0.0f;
+-
+-	if (projectClip(mvp, x, y + 1.0f, z, width, height, &ux, &uy, &ud))
+-		out[3] = sqrtf((ux - sx) * (ux - sx) + (uy - sy) * (uy - sy));
+-
+-	return true;
+-}
+-
+-void Mesh3D::releaseResources()
+-{
+-	p->fini();
+-	delete p;
+-}
++				df.DepthMask(GL_FALSE);
++			}
++			else
++			{
++				glState.blend.set(false);
++				df.DepthMask(GL_TRUE);
++			}
++
++			gl.DrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT,
++			                (const GLvoid *) (g.first * sizeof(GLushort)));
++		}
++
++		GLMeta::vaoUnbind(p->vao);
++	}
++
++	df.DepthMask(GL_TRUE);
++	gl.Disable(GL_DEPTH_TEST);
++
++	if (blendGroups)
++		unpremultiplyTarget(w, h);
++
++	unbindDepth();
++
++	glState.blendMode.pop();
++	glState.blend.pop();
++	glState.scissorTest.pop();
++	glState.viewport.pop();
++
++	if (canvas != target)
++		canvas->gpuDrawn();
++	target->gpuDrawn();
++}
++
++bool Mesh3D::available()
++{
++	return getMeshShader() != 0;
++}
++
++void Mesh3D::cameraMatrix(const float *eye, const float *target, float fovY,
++                          float aspect, float zNear, float zFar, float *out)
++{
++	float f[3] = { target[0] - eye[0], target[1] - eye[1], target[2] - eye[2] };
++	float fl = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
++	if (fl < 1e-6f)
++		fl = 1e-6f;
++	for (int i = 0; i < 3; ++i)
++		f[i] /= fl;
++
++	/* s = f x up, up = (0, 1, 0) */
++	float s[3] = { -f[2], 0.0f, f[0] };
++	float sl = sqrtf(s[0] * s[0] + s[2] * s[2]);
++	if (sl < 1e-6f)
++	{
++		s[0] = 1.0f; s[2] = 0.0f; sl = 1.0f;
++	}
++	s[0] /= sl; s[2] /= sl;
++
++	/* u = s x f */
++	float u[3] = { s[1] * f[2] - s[2] * f[1],
++	               s[2] * f[0] - s[0] * f[2],
++	               s[0] * f[1] - s[1] * f[0] };
++
++	float view[16] = {
++		s[0], u[0], -f[0], 0,
++		s[1], u[1], -f[1], 0,
++		s[2], u[2], -f[2], 0,
++		-(s[0] * eye[0] + s[1] * eye[1] + s[2] * eye[2]),
++		-(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]),
++		 (f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2]), 1
++	};
++
++	if (aspect <= 0.0f)
++		aspect = 1.0f;
++	if (zNear <= 0.0f)
++		zNear = 0.01f;
++	if (zFar <= zNear)
++		zFar = zNear + 1.0f;
++
++	const float t = 1.0f / tanf(fovY * 0.5f * 3.14159265358979f / 180.0f);
++	float proj[16] = {
++		t / aspect, 0, 0, 0,
++		0, t, 0, 0,
++		0, 0, (zFar + zNear) / (zNear - zFar), -1,
++		0, 0, (2.0f * zFar * zNear) / (zNear - zFar), 0
++	};
++
++	for (int c = 0; c < 4; ++c)
++		for (int r = 0; r < 4; ++r)
++		{
++			float v = 0.0f;
++			for (int k = 0; k < 4; ++k)
++				v += proj[k * 4 + r] * view[c * 4 + k];
++			out[c * 4 + r] = v;
++		}
++}
++
++void Mesh3D::modelMatrix(const float *mvp, float tx, float ty, float tz,
++                         float s, float rotYDeg, float *out)
++{
++	const float a = rotYDeg * 3.14159265358979f / 180.0f;
++	const float c = cosf(a) * s, sn = sinf(a) * s;
++	const float model[16] = {
++		c,  0, -sn, 0,
++		0,  s,  0,  0,
++		sn, 0,  c,  0,
++		tx, ty, tz, 1
++	};
++
++	for (int col = 0; col < 4; ++col)
++		for (int r = 0; r < 4; ++r)
++		{
++			float v = 0.0f;
++			for (int k = 0; k < 4; ++k)
++				v += mvp[k * 4 + r] * model[col * 4 + k];
++			out[col * 4 + r] = v;
++		}
++}
++
++static bool projectClip(const float *m, float x, float y, float z,
++                        int width, int height, float *sx, float *sy, float *depth)
++{
++	float cx = m[0] * x + m[4] * y + m[8] * z + m[12];
++	float cy = m[1] * x + m[5] * y + m[9] * z + m[13];
++	float cz = m[2] * x + m[6] * y + m[10] * z + m[14];
++	float cw = m[3] * x + m[7] * y + m[11] * z + m[15];
++
++	if (cw <= 1e-6f)
++		return false;
++
++	*sx = (cx / cw * 0.5f + 0.5f) * width;
++	*sy = (0.5f - cy / cw * 0.5f) * height;
++	*depth = cz / cw * 0.5f + 0.5f;
++
++	return true;
++}
++
++bool Mesh3D::project(const float *mvp, float x, float y, float z,
++                     int width, int height, float *out)
++{
++	float sx, sy, d, ux, uy, ud;
++
++	if (!projectClip(mvp, x, y, z, width, height, &sx, &sy, &d))
++		return false;
++
++	out[0] = sx;
++	out[1] = sy;
++	out[2] = d;
++	out[3] = 0.0f;
++
++	if (projectClip(mvp, x, y + 1.0f, z, width, height, &ux, &uy, &ud))
++		out[3] = sqrtf((ux - sx) * (ux - sx) + (uy - sy) * (uy - sy));
++
++	return true;
++}
++
++void Mesh3D::releaseResources()
++{
++	p->fini();
++	delete p;
++}
+diff --git a/src/display/sprite.cpp b/src/display/sprite.cpp
+index 531de2d..df9f800 100644
+--- a/src/display/sprite.cpp
++++ b/src/display/sprite.cpp
+@@ -36,6 +36,7 @@
+ #include "arcshader.h"
+ #include "exception.h"
+ #include "glstate.h"
++#include "graphics.h"
+ #include "quadarray.h"
+ #include "meshwarp.h"
+ 
+@@ -56,6 +57,12 @@ static float fwrap(float value, float range)
+     return res < 0 ? res + range : res;
+ }
+ 
++/* A picture whose copy has coordinates of its own */
++static bool splitRes(const Bitmap *b)
++{
++    return b->hasHires() && !b->hasTwin();
++}
++
+ struct SpritePrivate
+ {
+     Bitmap *bitmap;
+@@ -317,7 +324,7 @@ struct SpritePrivate
+         if (!nullOrDisposed(bitmap))
+         {
+             bmSize = Vec2i(bitmap->width(), bitmap->height());
+-            if (bitmap->hasHires())
++            if (splitRes(bitmap))
+             {
+                 bmSizeHires = Vec2i(bitmap->getHires()->width(), bitmap->getHires()->height());
+             }
+@@ -444,7 +451,7 @@ struct SpritePrivate
+         
+         tex.y += pos.y;
+         tex.h = pos.h;
+-        if (bitmap->hasHires())
++        if (splitRes(bitmap))
+         {
+             Vec2 bmSize = Vec2(bitmap->width(), bitmap->height());
+             Vec2 bmSizeHires = Vec2(bitmap->getHires()->width(), bitmap->getHires()->height());
+@@ -510,7 +517,7 @@ struct SpritePrivate
+                 return;
+             }
+             
+-            if (bitmap->hasHires())
++            if (splitRes(bitmap))
+             {
+                 Vec2 bmSize = Vec2(bitmap->width(), bitmap->height());
+                 Vec2 bmSizeHires = Vec2(bitmap->getHires()->width(), bitmap->getHires()->height());
+@@ -584,7 +591,7 @@ struct SpritePrivate
+         const FloatRect rect = userSrcRect();
+         const float bw = (float) bitmap->width();
+         const float bh = (float) bitmap->height();
+-        Bitmap *tb = bitmap->hasHires() ? bitmap->getHires() : bitmap;
++        Bitmap *tb = splitRes(bitmap) ? bitmap->getHires() : bitmap;
+         const Vec2 texel(1.f / tb->width(), 1.f / tb->height());
+ 
+         user->applySprite(s, texel, Vec2(bw, bh),
+@@ -599,7 +606,7 @@ struct SpritePrivate
+             const float pd = (float) shaderPad;
+             FloatRect tex(rect.x - pd, rect.y - pd, rect.w + pd * 2, rect.h + pd * 2);
+ 
+-            if (bitmap->hasHires() && bitmap->width() && bitmap->height())
++            if (splitRes(bitmap) && bitmap->width() && bitmap->height())
+             {
+                 const float sx = (float) bitmap->getHires()->width() / bitmap->width();
+                 const float sy = (float) bitmap->getHires()->height() / bitmap->height();
+@@ -667,7 +674,7 @@ struct SpritePrivate
+         glState.blend.pop();
+         glState.scissorTest.pop();
+         glState.viewport.pop();
+-        gl.BindFramebuffer(GL_FRAMEBUFFER, (GLuint) prev);
++        FBO::bind(FBO::ID((GLuint) prev));
+     }
+     
+     /* Second pass: the dot target k times larger, nearest, with the
+@@ -715,7 +722,7 @@ struct SpritePrivate
+             meshArray = new SimpleQuadArray;
+         
+         float tsx = 1.f, tsy = 1.f;
+-        if (!nullOrDisposed(bitmap) && bitmap->hasHires() && bitmap->width() && bitmap->height())
++        if (!nullOrDisposed(bitmap) && splitRes(bitmap) && bitmap->width() && bitmap->height())
+         {
+             tsx = (float) bitmap->getHires()->width() / bitmap->width();
+             tsy = (float) bitmap->getHires()->height() / bitmap->height();
+@@ -1294,7 +1301,8 @@ static bool grabMaterialBackdrop(Vec2 &sizeInv)
+     }
+ 
+     gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vp.x, vp.y, vp.w, vp.h);
+-    sizeInv = Vec2(1.f / vp.w, 1.f / vp.h);
++    const float ts = shState->graphics().targetScale();
++    sizeInv = Vec2(ts / vp.w, ts / vp.h);
+     return true;
+ }
+ 
+@@ -1317,8 +1325,8 @@ void Sprite::draw()
+     
+     int scalingMethod = NearestNeighbor;
+ 
+-    int sourceWidthHires = p->bitmap->hasHires() ? p->bitmap->getHires()->width() : p->bitmap->width();
+-    int sourceHeightHires = p->bitmap->hasHires() ? p->bitmap->getHires()->height() : p->bitmap->height();
++    int sourceWidthHires = splitRes(p->bitmap) ? p->bitmap->getHires()->width() : p->bitmap->width();
++    int sourceHeightHires = splitRes(p->bitmap) ? p->bitmap->getHires()->height() : p->bitmap->height();
+ 
+     double framebufferScalingFactor = shState->config().enableHires ? shState->config().framebufferScalingFactor : 1.0;
+ 
+@@ -1372,7 +1380,8 @@ void Sprite::draw()
+     if (dot)
+     {
+         const IntRect &vp = glState.viewport.get();
+-        MeshDot::screenMatrix(screenMat, vp.w, vp.h, spriteMat, p->adjustedSrcRect.w, p->mirrored);
++        const float ts = shState->graphics().targetScale();
++        MeshDot::screenMatrix(screenMat, (int) lround(vp.w / ts), (int) lround(vp.h / ts), spriteMat, p->adjustedSrcRect.w, p->mirrored);
+         screenFbo = p->beginDot();
+         spriteMat = p->dotMat;
+         opacity = 1.f;
+@@ -1387,7 +1396,7 @@ void Sprite::draw()
+     /* pixel_upscale: source dots magnified past 2x go through the dot rule */
+     SpriteUpscaleShader *up = 0;
+     if (p->pixelUpscale > 0.f && !useMaterial && !user && !dot &&
+-        !p->bitmap->getSmooth() && !p->bitmap->isMega() && !p->bitmap->hasHires())
++        !p->bitmap->getSmooth() && !p->bitmap->isMega() && !splitRes(p->bitmap))
+     {
+         const Vec2 &sc = p->trans.getScale();
+         if (std::max(fabsf(sc.x), fabsf(sc.y)) * p->pixelUpscale > 2.f)
+@@ -1416,7 +1425,7 @@ void Sprite::draw()
+         shader.setBushOpacity(p->bushOpacity.norm);
+ 
+         if (p->pattern && !p->pattern->isDisposed() && p->patternOpacity > 0) {
+-            shader.setPattern(p->pattern->getGLTypes().tex, Vec2(p->pattern->width(), p->pattern->height()));
++            shader.setPattern(p->pattern->shownGLTypes().tex, Vec2(p->pattern->width(), p->pattern->height()));
+             shader.setPatternBlendType(p->patternBlendType);
+             shader.setPatternTile(p->patternTile);
+             shader.setPatternZoom(p->patternZoom);
+@@ -1444,7 +1453,7 @@ void Sprite::draw()
+ 
+         if (!nullOrDisposed(p->materialMap)) {
+             Bitmap *m = p->materialMap;
+-            const TEXFBO &mt = m->getGLTypes();
++            const TEXFBO &mt = m->shownGLTypes();
+             const Rect &r = *p->materialRect;
+             const float mw = (float) m->width();
+             const float mh = (float) m->height();
+@@ -1458,7 +1467,7 @@ void Sprite::draw()
+         }
+ 
+         bool env = !nullOrDisposed(p->materialEnv);
+-        shader.setEnv(env ? p->materialEnv->getGLTypes().tex : TEX::ID(0), env);
++        shader.setEnv(env ? p->materialEnv->shownGLTypes().tex : TEX::ID(0), env);
+         bool ramp = !nullOrDisposed(p->materialRamp);
+         shader.setRamp(ramp ? p->materialRamp->getGLTypes().tex : TEX::ID(0), ramp);
+         shader.setBack(materialBackTex, backInv, back);
+@@ -1494,7 +1503,7 @@ void Sprite::draw()
+                 Debug() << "BUG: High-res Sprite pattern not implemented";
+             }
+ 
+-            shader.setPattern(p->pattern->getGLTypes().tex, Vec2(p->pattern->width(), p->pattern->height()));
++            shader.setPattern(p->pattern->shownGLTypes().tex, Vec2(p->pattern->width(), p->pattern->height()));
+             shader.setPatternBlendType(p->patternBlendType);
+             shader.setPatternTile(p->patternTile);
+             shader.setPatternZoom(p->patternZoom);
