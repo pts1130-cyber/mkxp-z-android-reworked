@@ -28,6 +28,8 @@
 #include "util.h"
 #include "debugwriter.h"
 
+#include "alstream.h"
+
 #include <SDL_sound.h>
 
 #include <stdlib.h>
@@ -36,6 +38,8 @@
 
 /* ARC: decoded effects are 32 bit float; the long move sounds of one battle
  * (Z moves, Ruin Light...) take 70 MB and more */
+#define ARC_SE_STREAM_MS 3000
+#define ARC_SE_STREAMS 4
 #define SE_CACHE_MEM (128*1024*1024)
 
 /* ARC: effect files up to this size are read into memory in one go */
@@ -107,7 +111,8 @@ SoundEmitter::SoundEmitter(const Config &conf)
       alSrcs(srcCount),
       atchBufs(srcCount),
       srcPrio(srcCount),
-      arcQuit(false)
+      arcQuit(false),
+      arcStreamNext(0)
 {
 	for (size_t i = 0; i < srcCount; ++i)
 	{
@@ -127,6 +132,9 @@ SoundEmitter::~SoundEmitter()
 	arcCond.notify_all();
 	if (arcWorker.joinable())
 		arcWorker.join();
+
+	for (size_t i = 0; i < arcStreams.size(); ++i)
+		delete arcStreams[i];
 
 	for (size_t i = 0; i < srcCount; ++i)
 	{
@@ -149,10 +157,20 @@ void SoundEmitter::play(const std::string &filename,
 	float _volume = clamp<int>(volume, 0, 100) / 100.0f;
 	float _pitch  = clamp<int>(pitch, 50, 150) / 100.0f;
 
+	if (arcIsLong(filename))
+	{
+		playStream(filename, _volume * GLOBAL_VOLUME, _pitch);
+		return;
+	}
+
 	SoundBuffer *buffer = allocateBuffer(filename);
 
 	if (!buffer)
+	{
+		if (arcIsLong(filename))
+			playStream(filename, _volume * GLOBAL_VOLUME, _pitch);
 		return;
+	}
 
 	/* Try to find first free source */
 	size_t i;
@@ -205,6 +223,57 @@ void SoundEmitter::stop()
 {
 	for (size_t i = 0; i < srcCount; i++)
 		AL::Source::stop(alSrcs[i]);
+
+	for (size_t i = 0; i < arcStreams.size(); ++i)
+		arcStreams[i]->stop();
+}
+
+bool SoundEmitter::arcIsLong(const std::string &filename)
+{
+	std::lock_guard<std::mutex> lock(arcLock);
+	return arcLong.count(filename) > 0;
+}
+
+/* long effect: stream it like a BGM instead of decoding the whole file */
+void SoundEmitter::playStream(const std::string &filename, float volume, float pitch)
+{
+	ALStream *s = 0;
+
+	for (size_t i = 0; i < arcStreams.size(); ++i)
+	{
+		if (arcStreams[i]->queryState() != ALStream::Playing)
+		{
+			s = arcStreams[i];
+			break;
+		}
+	}
+
+	if (!s)
+	{
+		if (arcStreams.size() < ARC_SE_STREAMS)
+		{
+			s = new ALStream(ALStream::NotLooped, "se");
+			arcStreams.push_back(s);
+		}
+		else
+		{
+			s = arcStreams[arcStreamNext % arcStreams.size()];
+			++arcStreamNext;
+		}
+	}
+
+	try
+	{
+		s->close();
+		s->open(filename);
+		s->setVolume(volume);
+		s->setPitch(pitch);
+		s->play(0);
+	}
+	catch (...)
+	{
+		Debug() << "SE stream failed:" << filename;
+	}
 }
 
 /* ARC: close function of the in-memory ops used by SoundOpenHandler.
@@ -238,6 +307,10 @@ struct SoundOpenHandler : FileSystem::OpenHandler
 	bool decodeOnly;
 	std::shared_ptr<ArcDecodedSound> decoded;
 
+	/* true = a long effect is only measured (isLong) and not decoded */
+	bool allowStream;
+	bool isLong;
+
 	/* ARC: timing for the log (milliseconds) */
 	double msRead;
 	double msDecode;
@@ -248,7 +321,7 @@ struct SoundOpenHandler : FileSystem::OpenHandler
 	int channels;
 
 	SoundOpenHandler()
-	    : buffer(0), decodeOnly(false),
+	    : buffer(0), decodeOnly(false), allowStream(true), isLong(false),
 	      msRead(0), msDecode(0), msUpload(0),
 	      fileBytes(-1), slurped(false), rate(0), channels(0)
 	{}
@@ -333,6 +406,16 @@ struct SoundOpenHandler : FileSystem::OpenHandler
 			SDL_RWclose(&ops);
 			free(mem);
 			return false;
+		}
+
+		if (allowStream && Sound_GetDuration(sample) >= ARC_SE_STREAM_MS)
+		{
+			isLong = true;
+			rate = (int) sample->actual.rate;
+			channels = (int) sample->actual.channels;
+			Sound_FreeSample(sample);
+			free(mem);
+			return true;
 		}
 
 		/* Do all of the decoding in the handler so we don't have
@@ -456,9 +539,11 @@ void SoundEmitter::workerMain()
 
 			name = arcQueue.front();
 			arcQueue.pop_front();
+			arcActive = name;
 		}
 
 		std::shared_ptr<ArcDecodedSound> result;
+		bool isLong = false;
 
 		try
 		{
@@ -466,6 +551,7 @@ void SoundEmitter::workerMain()
 			handler.decodeOnly = true;
 			shState->fileSystem().openRead(handler, name.c_str());
 			result = handler.decoded;
+			isLong = handler.isLong;
 		}
 		catch (...)
 		{
@@ -474,6 +560,9 @@ void SoundEmitter::workerMain()
 		{
 			std::lock_guard<std::mutex> lock(arcLock);
 
+			if (isLong)
+				arcLong.insert(name);
+
 			if (result)
 			{
 				result->key = name;
@@ -481,6 +570,7 @@ void SoundEmitter::workerMain()
 			}
 
 			arcPending.erase(name);
+			arcActive.clear();
 		}
 
 		arcCond.notify_all();
@@ -490,6 +580,9 @@ void SoundEmitter::workerMain()
 void SoundEmitter::preload(const std::string &filename, bool pin)
 {
 	adoptDecoded();
+
+	if (arcIsLong(filename))
+		return;
 
 	if (pin)
 		arcPinned.insert(filename);
@@ -572,8 +665,26 @@ SoundBuffer *SoundEmitter::allocateBuffer(const std::string &filename)
 
 			if (arcPending.count(filename))
 			{
-				arcCond.wait(lock, [this, &filename] { return arcPending.count(filename) == 0; });
-				waited = true;
+				if (arcActive == filename)
+				{
+					arcCond.wait(lock, [this, &filename] { return arcPending.count(filename) == 0; });
+					waited = true;
+				}
+				else
+				{
+					/* still queued behind other files: take it out of the queue
+					 * and decode it right here instead of waiting for the queue */
+					for (std::deque<std::string>::iterator it = arcQueue.begin(); it != arcQueue.end(); ++it)
+					{
+						if (*it == filename)
+						{
+							arcQueue.erase(it);
+							break;
+						}
+					}
+
+					arcPending.erase(filename);
+				}
 			}
 		}
 
@@ -602,6 +713,12 @@ SoundBuffer *SoundEmitter::allocateBuffer(const std::string &filename)
 		shState->fileSystem().openRead(handler, filename.c_str());
 		buffer = handler.buffer;
 
+		if (handler.isLong)
+		{
+			std::lock_guard<std::mutex> lock(arcLock);
+			arcLong.insert(filename);
+		}
+
 		/* ARC: log every effect that took 15 ms or more to load */
 		{
 			double total = arcTicksToMs(SDL_GetPerformanceCounter() - arcT0);
@@ -620,9 +737,12 @@ SoundBuffer *SoundEmitter::allocateBuffer(const std::string &filename)
 				           handler.slurped ? " 통째로" : " 조각조각",
 				           handler.msDecode, handler.msUpload,
 				           handler.rate, handler.channels,
-				           filename.c_str(), buffer ? "" : "  (실패)");
+				           filename.c_str(), buffer ? "" : (handler.isLong ? "  (긴 소리 = 스트림)" : "  (실패)"));
 			}
 		}
+
+		if (handler.isLong)
+			return 0;
 
 		if (!buffer)
 		{

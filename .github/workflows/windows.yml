@@ -60,6 +60,13 @@ jobs:
           git apply --check ../patchrepo/windows-engine/audio-cache.patch
           git apply ../patchrepo/windows-engine/audio-cache.patch
 
+      - name: Apply long SE stream patch
+        shell: bash
+        run: |
+          cd mkxp-z
+          git apply --check ../patchrepo/windows-engine/se-stream.patch
+          git apply ../patchrepo/windows-engine/se-stream.patch
+
       - name: Apply fast signal mutex patch
         shell: bash
         run: |

@@ -1,0 +1,334 @@
+diff --git a/binding/audio-binding.cpp b/binding/audio-binding.cpp
+index b846174a..e509cc0e 100644
+--- a/binding/audio-binding.cpp
++++ b/binding/audio-binding.cpp
+@@ -183,6 +183,17 @@ RB_METHOD(audio_seUnpinAll)
+ 	return Qnil;
+ }
+ 
++/* drops cached effects that are not playing and not pinned; returns freed bytes */
++RB_METHOD(audio_seCacheTrim)
++{
++	RB_UNUSED_PARAM;
++
++	int count = 0;
++	unsigned int freed = shState->audio().seTrimUnused(&count);
++
++	return UINT2NUM(freed);
++}
++
+ RB_METHOD(audioSetupMidi)
+ {
+ 	RB_UNUSED_PARAM;
+@@ -236,6 +247,7 @@ audioBindingInit()
+ 	BIND_PLAY_STOP( se )
+ 	_rb_define_module_function(module, "se_preload", audio_sePreload);
+ 	_rb_define_module_function(module, "se_unpin_all", audio_seUnpinAll);
++	_rb_define_module_function(module, "se_cache_trim", audio_seCacheTrim);
+ 
+ 	_rb_define_module_function(module, "__reset__", audioReset);
+ }
+diff --git a/src/audio/audio.cpp b/src/audio/audio.cpp
+index b64d92c5..c094243d 100644
+--- a/src/audio/audio.cpp
++++ b/src/audio/audio.cpp
+@@ -412,6 +412,11 @@ void Audio::seUnpinAll()
+ 	p->se.unpinAll();
+ }
+ 
++unsigned int Audio::seTrimUnused(int *count)
++{
++	return p->se.trimUnused(count);
++}
++
+ void Audio::setupMidi()
+ {
+ 	shState->midiState().initIfNeeded(shState->config());
+diff --git a/src/audio/audio.h b/src/audio/audio.h
+index cbbe0fd3..b2e62dad 100644
+--- a/src/audio/audio.h
++++ b/src/audio/audio.h
+@@ -67,6 +67,7 @@ public:
+ 	void seStop();
+ 	void sePreload(const char *filename, bool pin = false);
+ 	void seUnpinAll();
++	unsigned int seTrimUnused(int *count);
+ 
+ 	void setupMidi();
+ 	double bgmPos(int track = 0);
+diff --git a/src/audio/soundemitter.cpp b/src/audio/soundemitter.cpp
+index 2ae1ee68..a28d3dd3 100644
+--- a/src/audio/soundemitter.cpp
++++ b/src/audio/soundemitter.cpp
+@@ -28,8 +28,12 @@
+ #include "util.h"
+ #include "debugwriter.h"
+ 
++#include "alstream.h"
++
+ #include <SDL_sound.h>
+ 
++#define ARC_SE_STREAM_MS 3000
++#define ARC_SE_STREAMS 4
+ #define SE_CACHE_MEM (256*1024*1024) // 256 MB
+ 
+ struct SoundBuffer
+@@ -98,7 +102,8 @@ SoundEmitter::SoundEmitter(const Config &conf)
+       alSrcs(srcCount),
+       atchBufs(srcCount),
+       srcPrio(srcCount),
+-      arcQuit(false)
++      arcQuit(false),
++      arcStreamNext(0)
+ {
+ 	for (size_t i = 0; i < srcCount; ++i)
+ 	{
+@@ -119,6 +124,9 @@ SoundEmitter::~SoundEmitter()
+ 	if (arcWorker.joinable())
+ 		arcWorker.join();
+ 
++	for (size_t i = 0; i < arcStreams.size(); ++i)
++		delete arcStreams[i];
++
+ 	for (size_t i = 0; i < srcCount; ++i)
+ 	{
+ 		AL::Source::stop(alSrcs[i]);
+@@ -140,10 +148,20 @@ void SoundEmitter::play(const std::string &filename,
+ 	float _volume = clamp<int>(volume, 0, 100) / 100.0f;
+ 	float _pitch  = clamp<int>(pitch, 50, 150) / 100.0f;
+ 
++	if (arcIsLong(filename))
++	{
++		playStream(filename, _volume, _pitch);
++		return;
++	}
++
+ 	SoundBuffer *buffer = allocateBuffer(filename);
+ 
+ 	if (!buffer)
++	{
++		if (arcIsLong(filename))
++			playStream(filename, _volume, _pitch);
+ 		return;
++	}
+ 
+ 	/* Try to find first free source */
+ 	size_t i;
+@@ -196,6 +214,57 @@ void SoundEmitter::stop()
+ {
+ 	for (size_t i = 0; i < srcCount; i++)
+ 		AL::Source::stop(alSrcs[i]);
++
++	for (size_t i = 0; i < arcStreams.size(); ++i)
++		arcStreams[i]->stop();
++}
++
++bool SoundEmitter::arcIsLong(const std::string &filename)
++{
++	std::lock_guard<std::mutex> lock(arcLock);
++	return arcLong.count(filename) > 0;
++}
++
++/* long effect: stream it like a BGM instead of decoding the whole file */
++void SoundEmitter::playStream(const std::string &filename, float volume, float pitch)
++{
++	ALStream *s = 0;
++
++	for (size_t i = 0; i < arcStreams.size(); ++i)
++	{
++		if (arcStreams[i]->queryState() != ALStream::Playing)
++		{
++			s = arcStreams[i];
++			break;
++		}
++	}
++
++	if (!s)
++	{
++		if (arcStreams.size() < ARC_SE_STREAMS)
++		{
++			s = new ALStream(ALStream::NotLooped, "se");
++			arcStreams.push_back(s);
++		}
++		else
++		{
++			s = arcStreams[arcStreamNext % arcStreams.size()];
++			++arcStreamNext;
++		}
++	}
++
++	try
++	{
++		s->close();
++		s->open(filename);
++		s->setVolume(volume);
++		s->setPitch(pitch);
++		s->play(0);
++	}
++	catch (...)
++	{
++		Debug() << "SE stream failed:" << filename;
++	}
+ }
+ 
+ /* PCM produced by the worker thread, uploaded to OpenAL by the game thread */
+@@ -218,8 +287,12 @@ struct SoundOpenHandler : FileSystem::OpenHandler
+ 	bool decodeOnly;
+ 	std::shared_ptr<ArcDecodedSound> decoded;
+ 
++	/* true = a long effect is only measured (isLong) and not decoded */
++	bool allowStream;
++	bool isLong;
++
+ 	SoundOpenHandler()
+-	    : buffer(0), decodeOnly(false)
++	    : buffer(0), decodeOnly(false), allowStream(true), isLong(false)
+ 	{}
+ 
+ 	bool tryRead(SDL_RWops &ops, const char *ext)
+@@ -232,6 +305,13 @@ struct SoundOpenHandler : FileSystem::OpenHandler
+ 			return false;
+ 		}
+ 
++		if (allowStream && Sound_GetDuration(sample) >= ARC_SE_STREAM_MS)
++		{
++			isLong = true;
++			Sound_FreeSample(sample);
++			return true;
++		}
++
+ 		/* Do all of the decoding in the handler so we don't have
+ 		 * to keep the source ops around */
+ 		uint32_t decBytes = Sound_DecodeAll(sample);
+@@ -344,6 +424,7 @@ void SoundEmitter::workerMain()
+ 		}
+ 
+ 		std::shared_ptr<ArcDecodedSound> result;
++		bool isLong = false;
+ 
+ 		try
+ 		{
+@@ -351,6 +432,7 @@ void SoundEmitter::workerMain()
+ 			handler.decodeOnly = true;
+ 			shState->fileSystem().openRead(handler, name.c_str());
+ 			result = handler.decoded;
++			isLong = handler.isLong;
+ 		}
+ 		catch (...)
+ 		{
+@@ -359,6 +441,9 @@ void SoundEmitter::workerMain()
+ 		{
+ 			std::lock_guard<std::mutex> lock(arcLock);
+ 
++			if (isLong)
++				arcLong.insert(name);
++
+ 			if (result)
+ 			{
+ 				result->key = name;
+@@ -377,6 +462,9 @@ void SoundEmitter::preload(const std::string &filename, bool pin)
+ {
+ 	adoptDecoded();
+ 
++	if (arcIsLong(filename))
++		return;
++
+ 	if (pin)
+ 		arcPinned.insert(filename);
+ 
+@@ -411,6 +499,36 @@ void SoundEmitter::unpinAll()
+ 		node->data->pinned = false;
+ }
+ 
++/* drop cached effects that no source holds and the game did not pin */
++uint32_t SoundEmitter::trimUnused(int *count)
++{
++	uint32_t freed = 0;
++	*count = 0;
++
++	IntruListLink<SoundBuffer> *node = buffers.begin();
++
++	while (node != buffers.end())
++	{
++		IntruListLink<SoundBuffer> *next = node->next;
++		SoundBuffer *buf = node->data;
++
++		if (buf->refCount == 1 && !buf->pinned)
++		{
++			bufferHash.remove(buf->key);
++			buffers.remove(buf->link);
++			freed += buf->bytes;
++			++*count;
++			SoundBuffer::deref(buf);
++		}
++
++		node = next;
++	}
++
++	bufferBytes = bufferBytes > freed ? bufferBytes - freed : 0;
++
++	return freed;
++}
++
+ SoundBuffer *SoundEmitter::allocateBuffer(const std::string &filename)
+ {
+ 	adoptDecoded();
+@@ -474,6 +592,15 @@ SoundBuffer *SoundEmitter::allocateBuffer(const std::string &filename)
+ 		shState->fileSystem().openRead(handler, filename.c_str());
+ 		buffer = handler.buffer;
+ 
++		if (handler.isLong)
++		{
++			std::lock_guard<std::mutex> lock(arcLock);
++			arcLong.insert(filename);
++		}
++
++		if (handler.isLong)
++			return 0;
++
+ 		if (!buffer)
+ 		{
+ 			char buf[512];
+diff --git a/src/audio/soundemitter.h b/src/audio/soundemitter.h
+index 644db070..b02bf811 100644
+--- a/src/audio/soundemitter.h
++++ b/src/audio/soundemitter.h
+@@ -38,6 +38,7 @@
+ struct SoundBuffer;
+ struct Config;
+ struct ArcDecodedSound;
++struct ALStream;
+ 
+ struct SoundEmitter
+ {
+@@ -69,6 +70,9 @@ struct SoundEmitter
+ 	 * play() does not block the game thread. */
+ 	void preload(const std::string &filename, bool pin = false);
+ 
++	/* free cached effects not attached to a source and not pinned; returns bytes */
++	uint32_t trimUnused(int *count);
++
+ 	/* pinned effects are never pushed out of the cache until unpinAll() */
+ 	void unpinAll();
+ 
+@@ -77,6 +81,8 @@ private:
+ 	void insertBuffer(SoundBuffer *buffer, const std::string &filename);
+ 	void adoptDecoded();
+ 	void workerMain();
++	bool arcIsLong(const std::string &filename);
++	void playStream(const std::string &filename, float volume, float pitch);
+ 
+ 	std::mutex arcLock;
+ 	std::condition_variable arcCond;
+@@ -87,6 +93,11 @@ private:
+ 	std::thread arcWorker;
+ 	std::string arcActive;
+ 	bool arcQuit;
++
++	/* effects of ARC_SE_STREAM_MS or longer play from a stream, never cached */
++	std::unordered_set<std::string> arcLong;
++	std::vector<ALStream*> arcStreams;
++	size_t arcStreamNext;
+ };
+ 
+ #endif // SOUNDEMITTER_H

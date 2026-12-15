@@ -38,6 +38,7 @@
 struct SoundBuffer;
 struct Config;
 struct ArcDecodedSound;
+struct ALStream;
 
 struct SoundEmitter
 {
@@ -81,6 +82,8 @@ private:
 	void insertBuffer(SoundBuffer *buffer, const std::string &filename);
 	void adoptDecoded();
 	void workerMain();
+	bool arcIsLong(const std::string &filename);
+	void playStream(const std::string &filename, float volume, float pitch);
 
 	std::mutex arcLock;
 	std::condition_variable arcCond;
@@ -89,7 +92,13 @@ private:
 	std::unordered_set<std::string> arcPinned;
 	std::vector<std::shared_ptr<ArcDecodedSound> > arcDone;
 	std::thread arcWorker;
+	std::string arcActive;
 	bool arcQuit;
+
+	/* effects of ARC_SE_STREAM_MS or longer play from a stream, never cached */
+	std::unordered_set<std::string> arcLong;
+	std::vector<ALStream*> arcStreams;
+	size_t arcStreamNext;
 };
 
 #endif // SOUNDEMITTER_H

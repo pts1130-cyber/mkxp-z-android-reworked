@@ -115,6 +115,17 @@ RB_METHOD(audio_seUnpinAll)
 	return Qnil;
 }
 
+/* drops cached effects that are not playing and not pinned; returns freed bytes */
+RB_METHOD(audio_seCacheTrim)
+{
+	RB_UNUSED_PARAM;
+
+	int count = 0;
+	unsigned int freed = shState->audio().seTrimUnused(&count);
+
+	return UINT2NUM(freed);
+}
+
 RB_METHOD(audioSetupMidi)
 {
 	RB_UNUSED_PARAM;
@@ -166,6 +177,7 @@ audioBindingInit()
 	BIND_PLAY_STOP( se )
 	_rb_define_module_function(module, "se_preload", audio_sePreload);
 	_rb_define_module_function(module, "se_unpin_all", audio_seUnpinAll);
+	_rb_define_module_function(module, "se_cache_trim", audio_seCacheTrim);
 
 	_rb_define_module_function(module, "__reset__", audioReset);
 }
