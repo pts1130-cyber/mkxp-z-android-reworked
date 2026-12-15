@@ -183,6 +183,7 @@ static std::mutex g_arcLiveMx;
 struct BitmapPrivate
 {
     Bitmap *self;
+    unsigned int modCount = 0;
     
     struct {
         int width;
@@ -626,6 +627,7 @@ struct BitmapPrivate
             surface = 0;
         }
 
+        modCount++;
         self->modified();
     }
 };
@@ -2006,6 +2008,12 @@ Bitmap::Bitmap(const Bitmap &other, int frame)
 Bitmap::~Bitmap()
 {
     dispose();
+}
+
+unsigned int Bitmap::modCount() const
+{
+    guardDisposed();
+    return p->modCount;
 }
 
 int Bitmap::width() const

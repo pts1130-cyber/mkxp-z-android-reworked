@@ -209,6 +209,14 @@ jobs:
           git apply --ignore-whitespace ../patchrepo/windows-engine/screen-scale.patch
           git diff --stat
 
+      - name: Apply bitmap change counter patch
+        shell: bash
+        run: |
+          cd mkxp-z
+          git apply --check ../patchrepo/windows-engine/bitmap-modcount.patch
+          git apply ../patchrepo/windows-engine/bitmap-modcount.patch
+          git diff --stat
+
       - uses: msys2/setup-msys2@v2
         with:
           msystem: mingw64

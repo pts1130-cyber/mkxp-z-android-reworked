@@ -1,0 +1,71 @@
+diff --git a/binding/bitmap-binding.cpp b/binding/bitmap-binding.cpp
+index 846d160f..b3bc6866 100644
+--- a/binding/bitmap-binding.cpp
++++ b/binding/bitmap-binding.cpp
+@@ -220,6 +220,13 @@ RB_METHOD_GUARD(bitmapClear) {
+ }
+ RB_METHOD_GUARD_END
+ 
++RB_METHOD_GUARD(bitmapModCount) {
++    RB_UNUSED_PARAM;
++    Bitmap *b = getPrivateData<Bitmap>(self);
++    return UINT2NUM(b->modCount());
++}
++RB_METHOD_GUARD_END
++
+ RB_METHOD_GUARD(bitmapGetPixel) {
+     Bitmap *b = getPrivateData<Bitmap>(self);
+     
+@@ -1046,6 +1053,7 @@ void bitmapBindingInit() {
+     _rb_define_method(klass, "stretch_blt", bitmapStretchBlt);
+     _rb_define_method(klass, "fill_rect", bitmapFillRect);
+     _rb_define_method(klass, "clear", bitmapClear);
++    _rb_define_method(klass, "mod_count", bitmapModCount);
+     _rb_define_method(klass, "get_pixel", bitmapGetPixel);
+     _rb_define_method(klass, "set_pixel", bitmapSetPixel);
+     _rb_define_method(klass, "hue_change", bitmapHueChange);
+diff --git a/src/display/bitmap.cpp b/src/display/bitmap.cpp
+index 907705a2..776588f5 100644
+--- a/src/display/bitmap.cpp
++++ b/src/display/bitmap.cpp
+@@ -170,6 +170,7 @@ static std::mutex g_arcLiveMx;
+ struct BitmapPrivate
+ {
+     Bitmap *self;
++    unsigned int modCount = 0;
+     
+     struct {
+         int width;
+@@ -513,6 +514,7 @@ struct BitmapPrivate
+             surface = 0;
+         }
+         
++        modCount++;
+         self->modified();
+     }
+ };
+@@ -1496,6 +1498,12 @@ void Bitmap::initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool for
+     p->addTaintedArea(rect());
+ }
+ 
++unsigned int Bitmap::modCount() const
++{
++    guardDisposed();
++    return p->modCount;
++}
++
+ int Bitmap::width() const
+ {
+     guardDisposed();
+diff --git a/src/display/bitmap.h b/src/display/bitmap.h
+index 07a694b1..360075ad 100644
+--- a/src/display/bitmap.h
++++ b/src/display/bitmap.h
+@@ -52,6 +52,7 @@ public:
+ 
+ 	void initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool forceMega = false, TEXFBO *upTex = 0, int upRows = 0);
+ 
++	unsigned int modCount() const;
+ 	int width()  const;
+ 	int height() const;
+ 	bool hasHires() const;

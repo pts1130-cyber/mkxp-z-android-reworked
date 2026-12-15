@@ -66,6 +66,7 @@ public:
 	Bitmap(const Bitmap &other, int frame = -2);
 	~Bitmap();
 
+	unsigned int modCount() const;
 	int width()  const;
 	int height() const;
 	bool isMega() const;

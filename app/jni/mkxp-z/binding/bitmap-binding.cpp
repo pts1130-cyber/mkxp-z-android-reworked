@@ -238,6 +238,14 @@ RB_METHOD(bitmapClear) {
     return self;
 }
 
+RB_METHOD(bitmapModCount) {
+    RB_UNUSED_PARAM;
+    Bitmap *b = getPrivateData<Bitmap>(self);
+    unsigned int n = 0;
+    GUARD_EXC(n = b->modCount(););
+    return UINT2NUM(n);
+}
+
 RB_METHOD(bitmapGetPixel) {
     Bitmap *b = getPrivateData<Bitmap>(self);
     
@@ -972,6 +980,7 @@ void bitmapBindingInit() {
     _rb_define_method(klass, "stretch_blt", bitmapStretchBlt);
     _rb_define_method(klass, "fill_rect", bitmapFillRect);
     _rb_define_method(klass, "clear", bitmapClear);
+    _rb_define_method(klass, "mod_count", bitmapModCount);
     _rb_define_method(klass, "get_pixel", bitmapGetPixel);
     _rb_define_method(klass, "set_pixel", bitmapSetPixel);
     _rb_define_method(klass, "hue_change", bitmapHueChange);
