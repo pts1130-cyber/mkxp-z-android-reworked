@@ -23,6 +23,8 @@
 **                          # quads turned to the camera: right = [x, y, z] world
 **                          # direction of their width, height is +y; draws: 9 floats
 **                          # each: first count, move x y z, multiplier r g b a
+**   Mesh3D.opaque_pass(bitmap) { ... }   # several renders into one picture that is
+**                          # opaque all over: no alpha conversion between them
 **   Mesh3D.camera(eye, target, fov_y, aspect, near, far)  -> 16 floats
 **   Mesh3D.model(mvp, x, y, z[, scale, rot_y_deg]) -> 16 floats
 **   Mesh3D.project(mvp, x, y, z, width, height) -> [px, py, depth, px_per_unit] or nil
@@ -343,6 +345,28 @@ M3_METHOD(mesh3dRenderPoints) {
 }
 M3_METHOD_END
 
+static VALUE mesh3dPassEnd(VALUE) {
+  GFX_LOCK;
+  Mesh3D::endPass();
+  GFX_UNLOCK;
+  return Qnil;
+}
+
+M3_METHOD(mesh3dOpaquePass) {
+  RB_UNUSED_PARAM;
+  rb_check_argc(argc, 1);
+  rb_need_block();
+
+  VALUE targetV = argv[0];
+  Bitmap *target = getPrivateDataCheck<Bitmap>(targetV, BitmapType);
+  GFX_GUARD_EXC(Mesh3D::beginPass(target);)
+
+  VALUE ret = rb_ensure(rb_yield, targetV, mesh3dPassEnd, Qnil);
+  RB_GC_GUARD(targetV);
+  return ret;
+}
+M3_METHOD_END
+
 M3_METHOD(mesh3dAvailable) {
   RB_UNUSED_PARAM;
 
@@ -440,6 +464,7 @@ void mesh3dBindingInit() {
   _rb_define_method(klass, "render_points", mesh3dRenderPoints);
 
   rb_define_class_method(klass, "available?", mesh3dAvailable);
+  rb_define_class_method(klass, "opaque_pass", mesh3dOpaquePass);
   rb_define_class_method(klass, "camera", mesh3dCamera);
   rb_define_class_method(klass, "model", mesh3dModel);
   rb_define_class_method(klass, "project", mesh3dProject);

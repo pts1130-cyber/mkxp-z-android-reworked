@@ -176,6 +176,49 @@ void unbindDepth()
 	df.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
 }
 
+/* Bitmap drawn by a beginPass block, and whether its framebuffer still holds the depth buffer */
+struct DrawPass
+{
+	Bitmap *target;
+	GLuint held;
+	bool attached;
+} drawPass;
+
+void releasePassDepth()
+{
+	if (!drawPass.attached)
+		return;
+
+	drawPass.attached = false;
+	FBO::ID fbo(drawPass.held);
+	FBO::bind(fbo);
+	unbindDepth();
+}
+
+/* Bound framebuffer fbo gets the depth buffer unless the pass left it there */
+bool holdDepth(FBO::ID fbo, int w, int h, bool inPass)
+{
+	if (inPass && drawPass.attached && drawPass.held == fbo.gl && depthRB.w == w && depthRB.h == h)
+		return true;
+
+	if (drawPass.attached)
+	{
+		releasePassDepth();
+		FBO::bind(fbo);
+	}
+
+	if (!bindDepth(w, h))
+		return false;
+
+	if (inPass)
+	{
+		drawPass.attached = true;
+		drawPass.held = fbo.gl;
+	}
+
+	return true;
+}
+
 struct MipFuns
 {
 	void (M3D_CALL *GenerateMipmap)(GLenum);
@@ -893,7 +936,9 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 
 	FBO::bind(dst.fbo);
 
-	if (!bindDepth(w, h))
+	const bool inPass = drawPass.target == target;
+
+	if (!holdDepth(dst.fbo, w, h, inPass))
 	{
 		Debug() << "Mesh3D: target framebuffer incomplete with depth";
 		return;
@@ -907,7 +952,7 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 	/* Blended groups are drawn premultiplied (BlendNormal scales the source by its alpha but
 	 * not the target), then the target is turned back to straight alpha */
 	bool blendGroups = false;
-	if (p->vaoReady && p->vertexCount > 0)
+	if (!inPass && p->vaoReady && p->vertexCount > 0)
 		for (size_t i = 0; i < p->groups.size(); ++i)
 		{
 			const MeshGroup &g = p->groups[i];
@@ -1024,7 +1069,8 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
 	if (blendGroups)
 		unpremultiplyTarget(w, h);
 
-	unbindDepth();
+	if (!inPass)
+		unbindDepth();
 
 	glState.blendMode.pop();
 	glState.blend.pop();
@@ -1068,7 +1114,9 @@ void Mesh3D::renderPoints(Bitmap *target, const float *mvp, int group, const flo
 
 	FBO::bind(dst.fbo);
 
-	if (!bindDepth(w, h))
+	const bool inPass = drawPass.target == target;
+
+	if (!holdDepth(dst.fbo, w, h, inPass))
 	{
 		Debug() << "Mesh3D: target framebuffer incomplete with depth";
 		return;
@@ -1084,7 +1132,7 @@ void Mesh3D::renderPoints(Bitmap *target, const float *mvp, int group, const flo
 	df.DepthMask(GL_TRUE);
 	if (!keepDepth)
 		gl.Clear(GL_DEPTH_BUFFER_BIT);
-	if (!additive)
+	if (!additive && !inPass)
 		premultiplyTarget(getMeshShader());
 
 	gl.Enable(GL_DEPTH_TEST);
@@ -1148,10 +1196,11 @@ void Mesh3D::renderPoints(Bitmap *target, const float *mvp, int group, const flo
 	df.DepthMask(GL_TRUE);
 	gl.Disable(GL_DEPTH_TEST);
 
-	if (!additive)
+	if (!additive && !inPass)
 		unpremultiplyTarget(w, h);
 
-	unbindDepth();
+	if (!inPass)
+		unbindDepth();
 
 	glState.blendMode.pop();
 	glState.blend.pop();
@@ -1162,6 +1211,21 @@ void Mesh3D::renderPoints(Bitmap *target, const float *mvp, int group, const flo
 		target->twinDrawn();
 	else
 		target->gpuDrawn();
+}
+
+void Mesh3D::beginPass(Bitmap *target)
+{
+	releasePassDepth();
+	drawPass.target = target;
+}
+
+void Mesh3D::endPass()
+{
+	if (drawPass.target && drawPass.target->isDisposed())
+		drawPass.attached = false;
+
+	releasePassDepth();
+	drawPass.target = 0;
 }
 
 bool Mesh3D::available()

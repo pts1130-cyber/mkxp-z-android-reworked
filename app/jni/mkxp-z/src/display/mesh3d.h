@@ -59,6 +59,11 @@ public:
 	void renderPoints(Bitmap *target, const float *mvp, int group, const float *right,
 	                  const float *draws, int drawCount, bool keepDepth);
 
+	/* Until endPass, draws into target keep its depth buffer attached and skip the straight
+	 * alpha conversion. Only for a target whose every pixel is opaque after the first draw */
+	static void beginPass(Bitmap *target);
+	static void endPass();
+
 	static bool available();
 
 	/* Column-major perspective(fovY) * lookAt(eye, target, up = +y) */
