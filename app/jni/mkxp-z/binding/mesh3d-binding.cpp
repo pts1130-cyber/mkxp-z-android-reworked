@@ -17,6 +17,12 @@
 **                          # mvp: 16 floats column major; clear_color: Color,
 **                          # [r,g,b,a] 0..255 or nil (keep the picture);
 **                          # tint: [r,g,b(,a)] multipliers; add: [r,g,b] 0..255
+**   m.points = data        # 10 floats a point, at most MAX_POINTS: x y z half_w half_h
+**                          # u0 u1 v0 v1 strength; replaces the vertices
+**   m.render_points(target_bitmap, mvp, group, right, draws[, keep_depth])
+**                          # quads turned to the camera: right = [x, y, z] world
+**                          # direction of their width, height is +y; draws: 9 floats
+**                          # each: first count, move x y z, multiplier r g b a
 **   Mesh3D.camera(eye, target, fov_y, aspect, near, far)  -> 16 floats
 **   Mesh3D.model(mvp, x, y, z[, scale, rot_y_deg]) -> 16 floats
 **   Mesh3D.project(mvp, x, y, z, width, height) -> [px, py, depth, px_per_unit] or nil
@@ -285,6 +291,58 @@ M3_METHOD(mesh3dRender) {
 }
 M3_METHOD_END
 
+M3_METHOD(mesh3dSetPoints) {
+  rb_check_argc(argc, 1);
+
+  Mesh3D *m = getPrivateData<Mesh3D>(self);
+
+  const float *data = 0;
+  long n = 0;
+  VALUE keep = mesh3dFloats(argv[0], Mesh3D::PointFloats, Mesh3D::MaxPoints, &data, &n);
+
+  int count = 0;
+  GFX_GUARD_EXC(count = m->setPoints(data, (int) n);)
+
+  RB_GC_GUARD(keep);
+  return rb_fix_new(count);
+}
+M3_METHOD_END
+
+M3_METHOD(mesh3dPointCount) {
+  RB_UNUSED_PARAM;
+
+  Mesh3D *m = getPrivateData<Mesh3D>(self);
+
+  int v = 0;
+  GFX_GUARD_EXC(v = m->getPointCount();)
+
+  return rb_fix_new(v);
+}
+M3_METHOD_END
+
+M3_METHOD(mesh3dRenderPoints) {
+  VALUE targetV, mvpV, groupV, rightV, drawsV, keepV;
+  rb_scan_args(argc, argv, "51", &targetV, &mvpV, &groupV, &rightV, &drawsV, &keepV);
+
+  Mesh3D *m = getPrivateData<Mesh3D>(self);
+  Bitmap *target = getPrivateDataCheck<Bitmap>(targetV, BitmapType);
+
+  float mvp[16], right[3];
+  mesh3dMatrix(mvpV, mvp);
+  mesh3dVec3(rightV, right);
+  const int group = NUM2INT(groupV);
+
+  const float *draws = 0;
+  long n = 0;
+  VALUE keep = mesh3dFloats(drawsV, Mesh3D::PointDrawFloats, 4096, &draws, &n);
+
+  GFX_GUARD_EXC(m->renderPoints(target, mvp, group, right, draws, (int) n, RTEST(keepV));)
+
+  RB_GC_GUARD(keep);
+  return Qnil;
+}
+M3_METHOD_END
+
 M3_METHOD(mesh3dAvailable) {
   RB_UNUSED_PARAM;
 
@@ -377,6 +435,9 @@ void mesh3dBindingInit() {
   _rb_define_method(klass, "group_visible", mesh3dGroupVisible);
   _rb_define_method(klass, "eye_fade=", mesh3dSetEyeFade);
   _rb_define_method(klass, "render", mesh3dRender);
+  _rb_define_method(klass, "points=", mesh3dSetPoints);
+  _rb_define_method(klass, "point_count", mesh3dPointCount);
+  _rb_define_method(klass, "render_points", mesh3dRenderPoints);
 
   rb_define_class_method(klass, "available?", mesh3dAvailable);
   rb_define_class_method(klass, "camera", mesh3dCamera);
@@ -385,4 +446,5 @@ void mesh3dBindingInit() {
 
   rb_define_const(klass, "VERTEX_FLOATS", INT2FIX(Mesh3D::VertexFloats));
   rb_define_const(klass, "MAX_VERTICES", INT2FIX(Mesh3D::MaxVertices));
+  rb_define_const(klass, "MAX_POINTS", INT2FIX(Mesh3D::MaxPoints));
 }

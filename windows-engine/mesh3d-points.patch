@@ -1,0 +1,447 @@
+diff --git a/binding/mesh3d-binding.cpp b/binding/mesh3d-binding.cpp
+index 4802707b..b5c58a6a 100644
+--- a/binding/mesh3d-binding.cpp
++++ b/binding/mesh3d-binding.cpp
+@@ -17,6 +17,12 @@
+ **                          # mvp: 16 floats column major; clear_color: Color,
+ **                          # [r,g,b,a] 0..255 or nil (keep the picture);
+ **                          # tint: [r,g,b(,a)] multipliers; add: [r,g,b] 0..255
++**   m.points = data        # 10 floats a point, at most MAX_POINTS: x y z half_w half_h
++**                          # u0 u1 v0 v1 strength; replaces the vertices
++**   m.render_points(target_bitmap, mvp, group, right, draws[, keep_depth])
++**                          # quads turned to the camera: right = [x, y, z] world
++**                          # direction of their width, height is +y; draws: 9 floats
++**                          # each: first count, move x y z, multiplier r g b a
+ **   Mesh3D.camera(eye, target, fov_y, aspect, near, far)  -> 16 floats
+ **   Mesh3D.model(mvp, x, y, z[, scale, rot_y_deg]) -> 16 floats
+ **   Mesh3D.project(mvp, x, y, z, width, height) -> [px, py, depth, px_per_unit] or nil
+@@ -285,6 +291,58 @@ M3_METHOD(mesh3dRender) {
+ }
+ M3_METHOD_END
+ 
++M3_METHOD(mesh3dSetPoints) {
++  rb_check_argc(argc, 1);
++
++  Mesh3D *m = getPrivateData<Mesh3D>(self);
++
++  const float *data = 0;
++  long n = 0;
++  VALUE keep = mesh3dFloats(argv[0], Mesh3D::PointFloats, Mesh3D::MaxPoints, &data, &n);
++
++  int count = 0;
++  GFX_GUARD_EXC(count = m->setPoints(data, (int) n);)
++
++  RB_GC_GUARD(keep);
++  return rb_fix_new(count);
++}
++M3_METHOD_END
++
++M3_METHOD(mesh3dPointCount) {
++  RB_UNUSED_PARAM;
++
++  Mesh3D *m = getPrivateData<Mesh3D>(self);
++
++  int v = 0;
++  GFX_GUARD_EXC(v = m->getPointCount();)
++
++  return rb_fix_new(v);
++}
++M3_METHOD_END
++
++M3_METHOD(mesh3dRenderPoints) {
++  VALUE targetV, mvpV, groupV, rightV, drawsV, keepV;
++  rb_scan_args(argc, argv, "51", &targetV, &mvpV, &groupV, &rightV, &drawsV, &keepV);
++
++  Mesh3D *m = getPrivateData<Mesh3D>(self);
++  Bitmap *target = getPrivateDataCheck<Bitmap>(targetV, BitmapType);
++
++  float mvp[16], right[3];
++  mesh3dMatrix(mvpV, mvp);
++  mesh3dVec3(rightV, right);
++  const int group = NUM2INT(groupV);
++
++  const float *draws = 0;
++  long n = 0;
++  VALUE keep = mesh3dFloats(drawsV, Mesh3D::PointDrawFloats, 4096, &draws, &n);
++
++  GFX_GUARD_EXC(m->renderPoints(target, mvp, group, right, draws, (int) n, RTEST(keepV));)
++
++  RB_GC_GUARD(keep);
++  return Qnil;
++}
++M3_METHOD_END
++
+ M3_METHOD(mesh3dAvailable) {
+   RB_UNUSED_PARAM;
+ 
+@@ -377,6 +435,9 @@ void mesh3dBindingInit() {
+   _rb_define_method(klass, "group_visible", mesh3dGroupVisible);
+   _rb_define_method(klass, "eye_fade=", mesh3dSetEyeFade);
+   _rb_define_method(klass, "render", mesh3dRender);
++  _rb_define_method(klass, "points=", mesh3dSetPoints);
++  _rb_define_method(klass, "point_count", mesh3dPointCount);
++  _rb_define_method(klass, "render_points", mesh3dRenderPoints);
+ 
+   rb_define_class_method(klass, "available?", mesh3dAvailable);
+   rb_define_class_method(klass, "camera", mesh3dCamera);
+@@ -385,4 +446,5 @@ void mesh3dBindingInit() {
+ 
+   rb_define_const(klass, "VERTEX_FLOATS", INT2FIX(Mesh3D::VertexFloats));
+   rb_define_const(klass, "MAX_VERTICES", INT2FIX(Mesh3D::MaxVertices));
++  rb_define_const(klass, "MAX_POINTS", INT2FIX(Mesh3D::MaxPoints));
+ }
+diff --git a/src/display/mesh3d.cpp b/src/display/mesh3d.cpp
+index b821632d..702b8286 100644
+--- a/src/display/mesh3d.cpp
++++ b/src/display/mesh3d.cpp
+@@ -321,6 +321,26 @@ const char meshVert[] =
+ "	v_color = vec4(color.rgb, color.a * mix(1.0, k, eyeFade.w));\n"
+ "}\n";
+ 
++/* Points: color = half width offset, half height offset, strength, unused */
++const char pointVert[] =
++"uniform mat4 mvp;\n"
++"uniform vec3 right;\n"
++"uniform vec3 move;\n"
++"uniform float addMode;\n"
++"attribute vec3 position;\n"
++"attribute vec2 texCoord;\n"
++"attribute vec4 color;\n"
++"varying highp vec2 v_uv;\n"
++"varying lowp vec4 v_color;\n"
++"void main()\n"
++"{\n"
++"	vec4 p = mvp * vec4(position + move + right * color.x + vec3(0.0, color.y, 0.0), 1.0);\n"
++"	p.y = -p.y;\n"
++"	gl_Position = p;\n"
++"	v_uv = texCoord;\n"
++"	v_color = addMode > 0.5 ? vec4(vec3(color.z), 1.0) : vec4(1.0, 1.0, 1.0, color.z);\n"
++"}\n";
++
+ const char meshFrag[] =
+ "#if defined(GLSLES) && !defined(GL_FRAGMENT_PRECISION_HIGH)\n"
+ "#define HP mediump\n"
+@@ -387,11 +407,11 @@ const char meshFrag[] =
+ class MeshShader : public Shader
+ {
+ public:
+-	MeshShader()
++	MeshShader(const char *vert, int vertSize, const char *name, const char *title)
+ 	{
+-		Shader::init((const unsigned char *) meshVert, sizeof(meshVert) - 1,
++		Shader::init((const unsigned char *) vert, vertSize,
+ 		             (const unsigned char *) meshFrag, sizeof(meshFrag) - 1,
+-		             "mesh3d", "mesh3d", "Mesh3DShader");
++		             name, "mesh3d", title);
+ 
+ 		u_mvp = gl.GetUniformLocation(program, "mvp");
+ 		u_texSize = gl.GetUniformLocation(program, "texSize");
+@@ -405,10 +425,14 @@ public:
+ 		u_tex = gl.GetUniformLocation(program, "texture");
+ 		u_eyeFade = gl.GetUniformLocation(program, "eyeFade");
+ 		u_fadeRange = gl.GetUniformLocation(program, "fadeRange");
++		u_right = gl.GetUniformLocation(program, "right");
++		u_move = gl.GetUniformLocation(program, "move");
++		u_addMode = gl.GetUniformLocation(program, "addMode");
+ 	}
+ 
+ 	GLint u_mvp, u_texSize, u_wrap, u_useTex, u_smooth, u_hw, u_alpha, u_tint, u_add, u_tex;
+ 	GLint u_eyeFade, u_fadeRange;
++	GLint u_right, u_move, u_addMode;
+ };
+ 
+ MeshShader *meshShader;
+@@ -426,7 +450,7 @@ MeshShader *getMeshShader()
+ 	}
+ 
+ 	try {
+-		meshShader = new MeshShader();
++		meshShader = new MeshShader(meshVert, sizeof(meshVert) - 1, "mesh3d", "Mesh3DShader");
+ 	} catch (const Exception &e) {
+ 		meshShaderFailed = true;
+ 		Debug() << "Mesh3D shader unavailable:" << e.msg;
+@@ -435,6 +459,30 @@ MeshShader *getMeshShader()
+ 	return meshShader;
+ }
+ 
++MeshShader *pointShader;
++bool pointShaderFailed;
++
++MeshShader *getPointShader()
++{
++	if (pointShader || pointShaderFailed)
++		return pointShader;
++
++	if (!getMeshShader())
++	{
++		pointShaderFailed = true;
++		return 0;
++	}
++
++	try {
++		pointShader = new MeshShader(pointVert, sizeof(pointVert) - 1, "mesh3d_points", "Mesh3DPointShader");
++	} catch (const Exception &e) {
++		pointShaderFailed = true;
++		Debug() << "Mesh3D point shader unavailable:" << e.msg;
++	}
++
++	return pointShader;
++}
++
+ struct MeshVertex
+ {
+ 	float x, y, z, u, v, r, g, b, a;
+@@ -611,6 +659,7 @@ struct Mesh3DPrivate
+ 	GLMeta::VAO vao;
+ 	bool vaoReady;
+ 	int vertexCount;
++	int pointCount;
+ 	std::vector<MeshGroup> groups;
+ 	float eyeFade[5];
+ 	bool eyeFadeOn;
+@@ -618,6 +667,7 @@ struct Mesh3DPrivate
+ 	Mesh3DPrivate()
+ 	    : vaoReady(false),
+ 	      vertexCount(0),
++	      pointCount(0),
+ 	      eyeFadeOn(false)
+ 	{}
+ 
+@@ -693,10 +743,63 @@ int Mesh3D::setVertices(const float *data, int count)
+ 	GLMeta::vaoUnbind(p->vao);
+ 
+ 	p->vertexCount = count;
++	p->pointCount = 0;
++
++	return count;
++}
++
++int Mesh3D::setPoints(const float *data, int count)
++{
++	guardDisposed();
++
++	count = clamp(count, 0, (int) MaxPoints);
++
++	std::vector<MeshVertex> verts((size_t) count * 4);
++	std::vector<GLushort> index((size_t) count * 6);
++	for (int i = 0; i < count; ++i)
++	{
++		float q[PointFloats];
++		for (int k = 0; k < PointFloats; ++k)
++		{
++			const float v = data[i * PointFloats + k];
++			q[k] = m3dFinite(v) ? v : 0.0f;
++		}
++
++		for (int c = 0; c < 4; ++c)
++		{
++			const bool rightSide = c == 1 || c == 2;
++			const bool top = c >= 2;
++			const MeshVertex v = { q[0], q[1], q[2], rightSide ? q[6] : q[5], top ? q[7] : q[8],
++			                       rightSide ? q[3] : -q[3], top ? q[4] : -q[4], q[9], 1.0f };
++			verts[i * 4 + c] = v;
++		}
++
++		const int order[6] = { 0, 1, 2, 0, 2, 3 };
++		for (int k = 0; k < 6; ++k)
++			index[i * 6 + k] = (GLushort) (i * 4 + order[k]);
++	}
++
++	p->ensureVAO();
++
++	GLMeta::vaoBind(p->vao);
++	VBO::bind(p->vao.vbo);
++	VBO::uploadData((GLsizeiptr) (verts.size() * sizeof(MeshVertex)), count ? &verts[0] : 0);
++	IBO::bind(p->vao.ibo);
++	IBO::uploadData((GLsizeiptr) (index.size() * sizeof(GLushort)), count ? &index[0] : 0);
++	GLMeta::vaoUnbind(p->vao);
++
++	p->vertexCount = 0;
++	p->pointCount = count;
+ 
+ 	return count;
+ }
+ 
++int Mesh3D::getPointCount() const
++{
++	guardDisposed();
++	return p->pointCount;
++}
++
+ int Mesh3D::getVertexCount() const
+ {
+ 	guardDisposed();
+@@ -934,6 +1037,133 @@ void Mesh3D::render(Bitmap *target, const float *mvp,
+ 	target->gpuDrawn();
+ }
+ 
++void Mesh3D::renderPoints(Bitmap *target, const float *mvp, int group, const float *right,
++                          const float *draws, int drawCount, bool keepDepth)
++{
++	guardDisposed();
++
++	if (!target || target->isDisposed() || drawCount <= 0 || !p->vaoReady || p->pointCount == 0)
++		return;
++	if (group < 0 || group >= (int) p->groups.size())
++		return;
++
++	const MeshGroup &g = p->groups[group];
++	if (!g.visible || !g.texture || g.texture->isDisposed() || g.texture == target)
++		return;
++
++	target->ensureNonMega();
++
++	MeshShader *shader = getPointShader();
++	if (!shader)
++		return;
++
++	Bitmap *canvas = target->renderTwin(shState->graphics().renderScale());
++	TEXFBO &dst = canvas->getGLTypes();
++	const int w = dst.width;
++	const int h = dst.height;
++
++	if (w <= 0 || h <= 0)
++		return;
++
++	MipTex *mip = g.texture->hasHires() ? 0 : prepareMip(g.texture);
++
++	FBO::bind(dst.fbo);
++
++	if (!bindDepth(w, h))
++	{
++		Debug() << "Mesh3D: target framebuffer incomplete with depth";
++		return;
++	}
++
++	const bool additive = g.alpha == AlphaAdd;
++
++	glState.viewport.pushSet(IntRect(0, 0, w, h));
++	glState.scissorTest.pushSet(false);
++	glState.blend.pushSet(false);
++	glState.blendMode.pushSet(BlendNormal);
++
++	df.DepthMask(GL_TRUE);
++	if (!keepDepth)
++		gl.Clear(GL_DEPTH_BUFFER_BIT);
++	if (!additive)
++		premultiplyTarget(getMeshShader());
++
++	gl.Enable(GL_DEPTH_TEST);
++	df.DepthFunc(GL_LEQUAL);
++	df.DepthMask(GL_FALSE);
++
++	shader->bind();
++	gl.UniformMatrix4fv(shader->u_mvp, 1, GL_FALSE, mvp);
++	gl.Uniform3f(shader->u_right, right[0], right[1], right[2]);
++	gl.Uniform1f(shader->u_addMode, additive ? 1.0f : 0.0f);
++	gl.Uniform1i(shader->u_tex, 0);
++	gl.Uniform3f(shader->u_add, 0, 0, 0);
++	gl.Uniform1f(shader->u_useTex, 1.0f);
++	gl.Uniform1f(shader->u_hw, mip ? 1.0f : 0.0f);
++	gl.Uniform2f(shader->u_wrap, (float) g.wrapS, (float) g.wrapT);
++	gl.Uniform1f(shader->u_smooth, g.smooth ? 1.0f : 0.0f);
++	gl.Uniform1f(shader->u_alpha, (float) g.alpha);
++
++	gl.ActiveTexture(GL_TEXTURE0);
++
++	if (mip)
++	{
++		TEXFBO &src = g.texture->getGLTypes();
++		TEX::bind(mip->tex);
++		gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapMode(g.wrapS));
++		gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapMode(g.wrapT));
++		gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
++		gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, g.smooth ? GL_LINEAR : GL_NEAREST);
++		if (mf.aniso > 1.f)
++			mf.TexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, mf.aniso);
++		gl.Uniform2f(shader->u_texSize, (float) src.width, (float) src.height);
++	}
++	else
++	{
++		TEXFBO &src = g.texture->shownGLTypes();
++		TEX::bind(src.tex);
++		gl.Uniform2f(shader->u_texSize, (float) src.width, (float) src.height);
++	}
++
++	glState.blend.set(true);
++	glState.blendMode.set(additive ? BlendAddition : BlendNormal);
++
++	GLMeta::vaoBind(p->vao);
++
++	for (int i = 0; i < drawCount; ++i)
++	{
++		const float *d = draws + i * PointDrawFloats;
++		const int first = clamp((int) d[0], 0, p->pointCount);
++		const int count = clamp((int) d[1], 0, p->pointCount - first);
++		if (count == 0)
++			continue;
++
++		gl.Uniform3f(shader->u_move, d[2], d[3], d[4]);
++		gl.Uniform4f(shader->u_tint, d[5], d[6], d[7], d[8]);
++		gl.DrawElements(GL_TRIANGLES, count * 6, GL_UNSIGNED_SHORT,
++		                (const GLvoid *) (first * 6 * sizeof(GLushort)));
++	}
++
++	GLMeta::vaoUnbind(p->vao);
++
++	df.DepthMask(GL_TRUE);
++	gl.Disable(GL_DEPTH_TEST);
++
++	if (!additive)
++		unpremultiplyTarget(w, h);
++
++	unbindDepth();
++
++	glState.blendMode.pop();
++	glState.blend.pop();
++	glState.scissorTest.pop();
++	glState.viewport.pop();
++
++	if (canvas != target)
++		canvas->gpuDrawn();
++	target->gpuDrawn();
++}
++
+ bool Mesh3D::available()
+ {
+ 	return getMeshShader() != 0;
+diff --git a/src/display/mesh3d.h b/src/display/mesh3d.h
+index 2b0bd906..d67c705b 100644
+--- a/src/display/mesh3d.h
++++ b/src/display/mesh3d.h
+@@ -20,6 +20,11 @@ public:
+ 	/* x y z u v r g b a; v = 0 is the top row of the picture */
+ 	enum { VertexFloats = 9, MaxVertices = 65535 };
+ 
++	/* x y z half_w half_h u0 u1 v0 v1 strength: a quad that turns to the camera when drawn */
++	enum { PointFloats = 10, MaxPoints = 16383 };
++	/* first count, move x y z, multiplier r g b a */
++	enum { PointDrawFloats = 9 };
++
+ 	enum Wrap { WrapClamp = 0, WrapRepeat = 1, WrapMirror = 2 };
+ 	enum Alpha { AlphaOpaque = 0, AlphaCutout = 1, AlphaBlend = 2, AlphaAdd = 3, AlphaSub = 4 };
+ 
+@@ -29,6 +34,10 @@ public:
+ 	int setVertices(const float *data, int count);
+ 	int getVertexCount() const;
+ 
++	/* Replaces the vertices; only renderPoints draws them */
++	int setPoints(const float *data, int count);
++	int getPointCount() const;
++
+ 	int addGroup(Bitmap *texture, int first, int count,
+ 	             int wrapS, int wrapT, int alpha, bool smooth);
+ 	void clearGroups();
+@@ -44,6 +53,12 @@ public:
+ 	            const float *clearColor, const float *tint, const float *add,
+ 	            bool keepDepth = false);
+ 
++	/* Draws ranges of the points with one target pass. group: its picture, alpha mode
++	 * (blend multiplies alpha by strength, add multiplies colour by it); right: world
++	 * direction of the quads' width, their height is +y */
++	void renderPoints(Bitmap *target, const float *mvp, int group, const float *right,
++	                  const float *draws, int drawCount, bool keepDepth);
++
+ 	static bool available();
+ 
+ 	/* Column-major perspective(fovY) * lookAt(eye, target, up = +y) */

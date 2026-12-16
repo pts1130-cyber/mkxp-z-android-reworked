@@ -20,6 +20,11 @@ public:
 	/* x y z u v r g b a; v = 0 is the top row of the picture */
 	enum { VertexFloats = 9, MaxVertices = 65535 };
 
+	/* x y z half_w half_h u0 u1 v0 v1 strength: a quad that turns to the camera when drawn */
+	enum { PointFloats = 10, MaxPoints = 16383 };
+	/* first count, move x y z, multiplier r g b a */
+	enum { PointDrawFloats = 9 };
+
 	enum Wrap { WrapClamp = 0, WrapRepeat = 1, WrapMirror = 2 };
 	enum Alpha { AlphaOpaque = 0, AlphaCutout = 1, AlphaBlend = 2, AlphaAdd = 3, AlphaSub = 4 };
 
@@ -28,6 +33,10 @@ public:
 
 	int setVertices(const float *data, int count);
 	int getVertexCount() const;
+
+	/* Replaces the vertices; only renderPoints draws them */
+	int setPoints(const float *data, int count);
+	int getPointCount() const;
 
 	int addGroup(Bitmap *texture, int first, int count,
 	             int wrapS, int wrapT, int alpha, bool smooth);
@@ -43,6 +52,12 @@ public:
 	void render(Bitmap *target, const float *mvp,
 	            const float *clearColor, const float *tint, const float *add,
 	            bool keepDepth = false);
+
+	/* Draws ranges of the points with one target pass. group: its picture, alpha mode
+	 * (blend multiplies alpha by strength, add multiplies colour by it); right: world
+	 * direction of the quads' width, their height is +y */
+	void renderPoints(Bitmap *target, const float *mvp, int group, const float *right,
+	                  const float *draws, int drawCount, bool keepDepth);
 
 	static bool available();
 
