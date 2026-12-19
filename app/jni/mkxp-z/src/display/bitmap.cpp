@@ -890,8 +890,8 @@ namespace
         ArcPreItem() : stage(PRE_QUEUED), surf(0), rows(0) {}
     };
 
-    const size_t PRE_MAX_DONE = 32;
-    const size_t PRE_MAX_BYTES = 256u * 1024u * 1024u;
+    const size_t PRE_MAX_DONE = 64;
+    const size_t PRE_MAX_BYTES = 512u * 1024u * 1024u;
 
     /* upload ahead: at most this many bytes of uploaded-but-not-taken textures, this many ms per frame */
     size_t arcUpMaxBytes = 64u * 1024u * 1024u;
