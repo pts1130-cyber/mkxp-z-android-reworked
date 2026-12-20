@@ -2,6 +2,7 @@ L_PATH := $(call my-dir)
 
 # Include dependecies
 include $(L_PATH)/SDL2/Android.mk 
+SUPPORT_WEBP := true
 include $(L_PATH)/SDL2_image/Android.mk
 include $(L_PATH)/SDL2_ttf/Android.mk
 include $(L_PATH)/SDL2_sound.mk

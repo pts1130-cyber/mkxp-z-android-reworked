@@ -249,6 +249,13 @@ jobs:
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-libgomp
 
+      - name: Enable WebP in SDL_image
+        shell: msys2 {0}
+        run: |
+          cd mkxp-z/windows
+          grep -q 'DSDL2IMAGE_VENDORED=yes' Makefile || exit 1
+          sed -i 's/-DSDL2IMAGE_VENDORED=yes/-DSDL2IMAGE_VENDORED=yes -DSDL2IMAGE_WEBP=yes -DSDL2IMAGE_WEBP_SHARED=no/' Makefile
+          grep -n 'SDL2IMAGE_WEBP' Makefile
       - name: Build all dependencies
         shell: msys2 {0}
         run: |
