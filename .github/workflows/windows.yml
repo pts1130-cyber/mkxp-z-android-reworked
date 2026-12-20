@@ -233,6 +233,14 @@ jobs:
           git apply ../patchrepo/windows-engine/mesh3d-pass.patch
           git diff --stat
 
+      - name: Apply WebP transparent clear patch
+        shell: bash
+        run: |
+          cd mkxp-z
+          git apply --check ../patchrepo/windows-engine/webp-clear.patch
+          git apply ../patchrepo/windows-engine/webp-clear.patch
+          git diff --stat
+
       - uses: msys2/setup-msys2@v2
         with:
           msystem: mingw64

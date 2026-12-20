@@ -1,0 +1,42 @@
+diff --git a/src/display/bitmap.cpp b/src/display/bitmap.cpp
+index 0bba6cf..56c5b27 100644
+--- a/src/display/bitmap.cpp
++++ b/src/display/bitmap.cpp
+@@ -95,6 +95,21 @@ throw Exception(Exception::MKXPError, \
+ 
+ /* Normalize (= ensure width and
+  * height are positive) */
++/* ARC: lossy WebP leaves colour noise under fully transparent pixels; clear them to 0 like the PNG sheets */
++static void arcClearTransparent(SDL_Surface *s, const char *ext)
++{
++    if (!s || !ext || SDL_strcasecmp(ext, "webp") != 0) return;
++    if (s->format->BytesPerPixel != 4 || !s->format->Amask) return;
++    const Uint32 am = s->format->Amask;
++    if (SDL_MUSTLOCK(s) && SDL_LockSurface(s) != 0) return;
++    for (int y = 0; y < s->h; ++y) {
++        Uint32 *row = (Uint32 *)((Uint8 *)s->pixels + (size_t)y * s->pitch);
++        for (int x = 0; x < s->w; ++x)
++            if (!(row[x] & am)) row[x] = 0;
++    }
++    if (SDL_MUSTLOCK(s)) SDL_UnlockSurface(s);
++}
++
+ static IntRect normalizedRect(const IntRect &rect)
+ {
+     IntRect norm = rect;
+@@ -581,6 +596,7 @@ struct BitmapOpenHandler : FileSystem::OpenHandler
+             }
+         } else {
+             surface = IMG_LoadTyped_RW(&ops, 1, ext);
++            arcClearTransparent(surface, ext);
+         }
+         return (surface || gif);
+     }
+@@ -600,6 +616,7 @@ struct ArcImageHandler : FileSystem::OpenHandler
+             return false;
+ 
+         surface = IMG_LoadTyped_RW(&ops, 1, ext);
++        arcClearTransparent(surface, ext);
+         return surface != 0;
+     }
+ };

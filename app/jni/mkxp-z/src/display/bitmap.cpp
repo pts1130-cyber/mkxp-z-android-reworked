@@ -689,6 +689,21 @@ static void arcKeepRegister(BitmapPrivate *p)
 /* ARC: shrink an ABGR8888 surface by an integer factor with an alpha-weighted
  * (premultiplied) box filter, so transparent pixels (RGB 0) do not darken edges.
  * Pure CPU work, safe on the preload worker thread. */
+/* ARC: lossy WebP leaves colour noise under fully transparent pixels; clear them to 0 like the PNG sheets */
+static void arcClearTransparent(SDL_Surface *s, const char *ext)
+{
+    if (!s || !ext || SDL_strcasecmp(ext, "webp") != 0) return;
+    if (s->format->BytesPerPixel != 4 || !s->format->Amask) return;
+    const Uint32 am = s->format->Amask;
+    if (SDL_MUSTLOCK(s) && SDL_LockSurface(s) != 0) return;
+    for (int y = 0; y < s->h; ++y) {
+        Uint32 *row = (Uint32 *)((Uint8 *)s->pixels + (size_t)y * s->pitch);
+        for (int x = 0; x < s->w; ++x)
+            if (!(row[x] & am)) row[x] = 0;
+    }
+    if (SDL_MUSTLOCK(s)) SDL_UnlockSurface(s);
+}
+
 static SDL_Surface *arcDownscaleSurface(SDL_Surface *src, int div)
 {
     if (!src || div <= 1 || src->format->BytesPerPixel != 4)
@@ -860,6 +875,7 @@ struct BitmapOpenHandler : FileSystem::OpenHandler
             ops.read = arcTimedRead;
             Uint64 t0 = SDL_GetPerformanceCounter();
             surface = IMG_LoadTyped_RW(&ops, 1, ext);
+            arcClearTransparent(surface, ext);
             Uint64 total = SDL_GetPerformanceCounter() - t0;
             readMs = arcMs(arcReadTicks);
             decodeMs = arcMs(total) - readMs;
@@ -966,6 +982,7 @@ namespace
         {
             isGif = IMG_isGIF(&ops) != 0;
             surface = IMG_LoadTyped_RW(&ops, 1, ext);
+            arcClearTransparent(surface, ext);
             return surface != 0;
         }
     };

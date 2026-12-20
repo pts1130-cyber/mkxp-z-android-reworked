@@ -3498,6 +3498,8 @@ static int read_rgba(const std::string& path, std::vector<uint8_t>& rgba, int& w
     if (!WebPGetInfo(f.data(), f.size(), &w, &h) || w <= 0 || h <= 0) return 22;
     rgba.resize((size_t)w * h * 4);
     if (!WebPDecodeRGBAInto(f.data(), f.size(), rgba.data(), rgba.size(), w * 4)) return 22;
+    for (size_t i = 0; i < rgba.size(); i += 4)
+      if (!rgba[i + 3]) rgba[i] = rgba[i + 1] = rgba[i + 2] = 0;
     return 0;
 #else
     return 22;
