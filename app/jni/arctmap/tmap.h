@@ -11,6 +11,7 @@ struct Params {
   bool hash_mix = false;
   bool tri_check = false; float tri_lo = 0.5f, tri_hi = 2.0f;
   int hole_na = 12, hole_nb = 3;
+  bool hole_grow = false;         // rejected triangles' body pixels take the nearest kept facet through the body
   double shade_w = 0.9, tilt = 0.45, smooth_n = 0.0;
   bool broad_fast = false;        // float32 sums for the body-scale blur (not bit-exact, ~2x faster)
   double broad = 0.0, broad_gain = 0.8, broad_tilt = 0.15, facet_n = 0.0;
@@ -53,6 +54,8 @@ void resize_linear_f32(const float* src, int w, int h, int k, float* dst);
 void gauss_f32(float* a, int w, int h, double sigma);
 void gauss_f64(double* a, int w, int h, double sigma);
 void edt(const uint8_t* m, int w, int h, double* out);
+// a triangle keeps its shape from frame 0 (p) to this frame (q): not flipped and stretched / squeezed along no axis past hi / lo
+bool shape_ok(const double* p, const double* q, double lo, double hi);
 void fill_tris(const float* v, int nt, const int32_t* tri, const uint8_t* ok, int W, int H, int32_t* ids);
 void rgb2hsv8(const uint8_t* rgb, int stride, int n, uint8_t* hsv);
 double hmix(uint32_t a, uint32_t b, uint32_t c);
@@ -64,7 +67,7 @@ double hmix(uint32_t a, uint32_t b, uint32_t c);
 #else
 #define TMAP_EXPORT __attribute__((visibility("default")))
 #endif
-#define TMAP_VERSION 11
+#define TMAP_VERSION 12
 
 // C ABI (MiniFFI: integers and pointers only, <= 10 args; returns are numbers)
 // ip = int32[8] {buf_w, h, frame_w, k, sid, frame, src_x, flags}: rgba = buf_w x h pixels holding the frame at x = src_x
@@ -103,6 +106,9 @@ TMAP_EXPORT int tmap_map_start(int map, int frame);
 TMAP_EXPORT int tmap_map_ready(int map, uint8_t* out);           // nf bytes, 1 = frame readable with tmap_map_cell
 TMAP_EXPORT int tmap_map_cell(int map, int frame, int32_t* io);  // io int32[14], 14 not built yet, 15 gone (wait for the blob)
 TMAP_EXPORT int tmap_map_cell_read(int map, int frame, int kind, uint8_t* out);  // kind 0 map, 1 facet, 2 aux
+// v12: triangle check on both axes of the frame-0 to frame change (not area alone); par "hole_grow 1"
+// v12: map flags bit1 = glass maps (facet atlases hold each pixel's offset to frame 0, 1/16 sprite px big-endian + 32768)
+TMAP_EXPORT int tm_glass(const uint8_t* tmv, int len, const uint8_t* rgba, int fw, int fh, int f, float* out);
 // v11: sprite sheet read (PNG decode, frame cut, picture key, frame-0 brightness spread) on a worker, frames handed to a map
 TMAP_EXPORT int tmap_prep_new(const int32_t* ip, const char* path, const int32_t* tab, const double* lut);
 TMAP_EXPORT int tmap_prep_poll(int prep, uint8_t* out);           // 0 running, 1 done, >= 11 error; out int32[4]

@@ -68,6 +68,7 @@ bool parse_params(const std::string& text, Params& P) {
     if (key == "hash") P.hash_mix = a == 1.0;
     else if (key == "tri_check") { P.tri_check = true; P.tri_lo = (float)v[0]; P.tri_hi = (float)(v.size() > 1 ? v[1] : 2.0); }
     else if (key == "hole_poster") { P.hole_na = (int)v[0]; P.hole_nb = (int)v[1]; }
+    else if (key == "hole_grow") P.hole_grow = a != 0;
     else if (key == "keep_main") P.keep_main = (int)a;
     else if (key == "main_hf") { P.has_main_hf = true; P.main_h = v[0]; P.main_frac = v.size() > 1 ? v[1] : 0; P.main_none = std::isnan(v[0]); }
     else if (key == "a_lo") { P.has_a_lo = true; P.a_lo = a; }
@@ -413,6 +414,17 @@ static void fill_poly(int32_t* img, int W, int H, const int64_t* px, const int64
 }
 }  // namespace cvr
 
+bool shape_ok(const double* p, const double* q, double lo, double hi) {
+  const double ux = p[2] - p[0], uy = p[3] - p[1], vx = p[4] - p[0], vy = p[5] - p[1];
+  const double det0 = ux * vy - vx * uy;
+  if (std::fabs(det0) < 1e-9) return false;
+  const double sx = q[2] - q[0], sy = q[3] - q[1], tx = q[4] - q[0], ty = q[5] - q[1];
+  const double a = (sx * vy - tx * uy) / det0, b = (tx * ux - sx * vx) / det0;
+  const double c = (sy * vy - ty * uy) / det0, d = (ty * ux - sy * vx) / det0;
+  const double E = (a + d) * 0.5, F = (a - d) * 0.5, G = (c + b) * 0.5, H = (c - b) * 0.5;
+  const double Q = std::sqrt(E * E + H * H), R = std::sqrt(F * F + G * G);
+  return Q > R && Q + R < hi && Q - R > lo;
+}
 void fill_tris(const float* v, int nt, const int32_t* tri, const uint8_t* ok, int W, int H, int32_t* ids) {
   for (int i = 0; i < nt; i++) {
     if (ok && !ok[i]) continue;
@@ -666,10 +678,11 @@ struct Job {
         const float *A = p + tri[i * 3] * 2, *B = p + tri[i * 3 + 1] * 2, *C = p + tri[i * 3 + 2] * 2;
         return 0.5f * ((B[0] - A[0]) * (C[1] - A[1]) - (C[0] - A[0]) * (B[1] - A[1]));
       };
+      (void)area;
       for (int i = 0; i < nt0; i++) {
-        float a0 = area(p0.data(), i), b1 = area(v.data(), i);
-        float r = b1 / (std::fabs(a0) < 1e-6f ? 1e-6f : a0);
-        ok[i] = (r > P.tri_lo) && (r < P.tri_hi);
+        double p[6], q[6];
+        for (int c = 0; c < 3; c++) { p[2 * c] = p0[tri[i * 3 + c] * 2]; p[2 * c + 1] = p0[tri[i * 3 + c] * 2 + 1]; q[2 * c] = v[tri[i * 3 + c] * 2]; q[2 * c + 1] = v[tri[i * 3 + c] * 2 + 1]; }
+        ok[i] = shape_ok(p, q, P.tri_lo, P.tri_hi);
       }
     }
     fill_tris(v.data(), nt0, tri.data(), ok.data(), W, H, ids.data());
@@ -717,15 +730,75 @@ struct Job {
       n0[I] = aa / l; n1v[I] = bb / l;
     }
   }
+  // ---- rejected triangles' body pixels: cells of the nearest vertex of this frame's mesh on the body, pixels of a hole
+  // no such cell reaches the nearest kept facet; distances are Euclidean to the seed point, carried through the hole
+  // (two sweeps each way). Kept in grow (-1 = not reached; < nt0 kept facet, nt0 + v vertex cell); each becomes a
+  // facet of its own after the cells below
+  std::vector<int32_t> grow;
+  void sweep(std::vector<double>& d, std::vector<float>& sx, std::vector<float>& sy, const std::vector<uint8_t>& pass) {
+    auto relax = [&](int I, int J) {
+      if (!body[J] || !(d[J] < 1e300)) return;
+      const double x = (double)(I % W) - sx[J], y = (double)(I / W) - sy[J], e = x * x + y * y;
+      if (e < d[I]) { d[I] = e; sx[I] = sx[J]; sy[I] = sy[J]; grow[I] = grow[J]; }
+    };
+    for (int rep = 0; rep < 2; rep++) {
+      for (int y = by0; y <= by1; y++)
+        for (int x = bx0; x <= bx1; x++) {
+          const int I = y * W + x; if (!pass[I]) continue;
+          if (x > bx0) relax(I, I - 1);
+          if (y > by0) { relax(I, I - W); if (x > bx0) relax(I, I - W - 1); if (x < bx1) relax(I, I - W + 1); }
+        }
+      for (int y = by1; y >= by0; y--)
+        for (int x = bx1; x >= bx0; x--) {
+          const int I = y * W + x; if (!pass[I]) continue;
+          if (x < bx1) relax(I, I + 1);
+          if (y < by1) { relax(I, I + W); if (x < bx1) relax(I, I + W + 1); if (x > bx0) relax(I, I + W - 1); }
+        }
+    }
+  }
+  void grow_holes() {
+    grow.assign(N, -1);
+    if (bx1 < bx0) return;
+    std::vector<uint8_t> hole(N, 0);
+    bool any = false;
+    for (int I : bp) if (ids[I] < 0) { hole[I] = 1; any = true; }
+    if (!any) return;
+    std::vector<double> d(N, 1e301);
+    std::vector<float> sx(N, 0.f), sy(N, 0.f);
+    for (int i = nv - 1; i >= 0; i--) {
+      const float fx = std::nearbyint(v[2 * i]), fy = std::nearbyint(v[2 * i + 1]);
+      if (!(fx >= 0.f && fy >= 0.f && fx < (float)W && fy < (float)H)) continue;
+      const int I = (int)fy * W + (int)fx;
+      if (!body[I]) continue;
+      const double x = fx - v[2 * i], y = fy - v[2 * i + 1], e = x * x + y * y;
+      if (e < d[I] || grow[I] < 0) { d[I] = e; sx[I] = v[2 * i]; sy[I] = v[2 * i + 1]; grow[I] = nt0 + i; }
+    }
+    sweep(d, sx, sy, hole);
+    std::vector<uint8_t> rest(N, 0);
+    bool left = false;
+    for (int I : bp) if (hole[I] && grow[I] < 0) { rest[I] = 1; left = true; }
+    if (left) {
+      std::vector<int32_t> keep(grow);
+      for (int I : bp) {
+        if (ids[I] >= 0) { d[I] = 0; sx[I] = (float)(I % W); sy[I] = (float)(I / W); grow[I] = ids[I]; }
+        else if (!rest[I]) { d[I] = 1e301; grow[I] = -1; }
+      }
+      sweep(d, sx, sy, rest);
+      for (int I : bp) if (hole[I] && !rest[I]) grow[I] = keep[I];
+    }
+    for (int I : bp) if (ids[I] >= 0) grow[I] = -1;
+  }
   // ---- holes left by rejected triangles: cells of quantised normal direction
   void holes() {
     nt = nt0;
+    grow.clear();
+    if (P.tri_check && P.hole_grow) grow_holes();
     if (P.tri_check) {
       std::vector<int32_t> key(N, -1);
       bool any = false;
       const int na = P.hole_na, nb = P.hole_nb;
       for (int I : bp) {
-        if (ids[I] >= 0) continue;
+        if (ids[I] >= 0 || (!grow.empty() && grow[I] >= 0)) continue;
         double ang = (std::atan2(n1v[I], n0[I]) / (2 * PI) + 0.5) * na;
         double mag = std::sqrt(n0[I] * n0[I] + n1v[I] * n1v[I]);
         long long qa = ((long long)std::floor(ang + 0.5)) % na; if (qa < 0) qa += na;
@@ -748,6 +821,12 @@ struct Job {
           nt = nt0 + nc;
         }
       }
+      if (!grow.empty()) {
+        bool g = false;
+        for (int I : bp) if (ids[I] < 0 && grow[I] >= 0) { ids[I] = nt + grow[I]; g = true; }
+        if (g) nt += nt0 + nv;
+      }
+      std::vector<int32_t>().swap(grow);
     }
     {
       std::vector<int32_t> cp(N, -1);
@@ -1968,9 +2047,10 @@ struct Sprite {
           const float cx = P[2 * tri[3 * t + 2]], cy = P[2 * tri[3 * t + 2] + 1];
           return 0.5f * ((bx - ax) * (cy - ay) - (cx - ax) * (by - ay));
         };
-        const float a0 = area(p0.data()), a1 = area(vf.data());
-        const float r = a1 / (std::fabs(a0) < 1e-6f ? 1e-6f : a0);
-        if (r > 0.5f && r < 2.0f) ok[t >> 3] |= (uint8_t)(1u << (t & 7));
+        (void)area;
+        double p[6], q[6];
+        for (int c = 0; c < 3; c++) { p[2 * c] = p0[2 * tri[3 * t + c]]; p[2 * c + 1] = p0[2 * tri[3 * t + c] + 1]; q[2 * c] = vf[2 * tri[3 * t + c]]; q[2 * c + 1] = vf[2 * tri[3 * t + c] + 1]; }
+        if (tmap::shape_ok(p, q, 0.5, 2.0)) ok[t >> 3] |= (uint8_t)(1u << (t & 7));
       }
     }
     std::vector<std::vector<int16_t>>().swap(lf); std::vector<std::vector<int16_t>>().swap(lb);
@@ -2017,9 +2097,10 @@ struct Sprite {
         const float cx = P[2 * tri[3 * t + 2]], cy = P[2 * tri[3 * t + 2] + 1];
         return 0.5f * ((bx - ax) * (cy - ay) - (cx - ax) * (by - ay));
       };
-      const float a0 = area(p0.data()), a1 = area(v.data());
-      const float r = a1 / (std::fabs(a0) < 1e-6f ? 1e-6f : a0);
-      if (r > 0.5f && r < 2.0f) ok[t >> 3] |= (uint8_t)(1u << (t & 7));
+      (void)area;
+      double p[6], q[6];
+      for (int c = 0; c < 3; c++) { p[2 * c] = p0[2 * tri[3 * t + c]]; p[2 * c + 1] = p0[2 * tri[3 * t + c] + 1]; q[2 * c] = v[2 * tri[3 * t + c]]; q[2 * c + 1] = v[2 * tri[3 * t + c] + 1]; }
+      if (tmap::shape_ok(p, q, 0.5, 2.0)) ok[t >> 3] |= (uint8_t)(1u << (t & 7));
     }
     return 0;
   }
@@ -2362,7 +2443,7 @@ TMAP_EXPORT void tm_resize_lin(const float* s, int sw, int sh, float* d, int dw,
 //   (u32 n: bit31 set = n&0x7fffffff copies of the next pixel, else n literal pixels)
 namespace tmap { namespace mp {
 static const int MARGIN = 1, MAX_SIDE = 4096;
-static const uint32_t CACHE_VER = 9;  // map bytes unchanged since v9, so those cache files stay valid
+static const uint32_t CACHE_VER = 10;  // v12 triangle check and glass maps
 static std::atomic<long long> g_mem{0}, g_peak{0};
 static void mem_add(long long d) {
   long long v = g_mem.fetch_add(d) + d, p = g_peak.load();
@@ -2401,6 +2482,7 @@ struct Map {
   double dc = 0.5;
   std::vector<uint8_t> blob;
   bool v6 = false;
+  bool glass = false;  // facet atlases carry frame-0 offsets (glass_disp) instead of facet hashes
   int nv = 0, nt = 0;
   std::vector<int16_t> q0, dv, dv0;  // dv0 / ok0: the tracker's own values (other frames read these)
   std::vector<uint8_t> ok0;
@@ -2669,11 +2751,9 @@ static void mend_frame(Map& m, int f) {
     vert(m, f, a, x[0], y[0]); vert(m, f, b, x[1], y[1]); vert(m, f, c, x[2], y[2]);
     const double px0 = m.q0[(size_t)a * 2] / 16.0, py0 = m.q0[(size_t)a * 2 + 1] / 16.0, px1 = m.q0[(size_t)b * 2] / 16.0, py1 = m.q0[(size_t)b * 2 + 1] / 16.0;
     const double px2 = m.q0[(size_t)c * 2] / 16.0, py2 = m.q0[(size_t)c * 2 + 1] / 16.0;
-    const double a0 = 0.5 * ((px1 - px0) * (py2 - py0) - (px2 - px0) * (py1 - py0));
-    const double a1 = 0.5 * ((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
-    const double r = a1 / (std::fabs(a0) < 1e-6 ? 1e-6 : a0);
+    const double p[6] = {px0, py0, px1, py1, px2, py2}, q[6] = {x[0], y[0], x[1], y[1], x[2], y[2]};
     uint8_t& byte = m.tmv[o_ok + (t >> 3)];
-    if (r > 0.5 && r < 2.0) byte |= (uint8_t)(1u << (t & 7)); else byte &= (uint8_t)~(1u << (t & 7));
+    if (tmap::shape_ok(p, q, 0.5, 2.0)) byte |= (uint8_t)(1u << (t & 7)); else byte &= (uint8_t)~(1u << (t & 7));
   }
 }
 static void cut_eyes(Map& m, int i, std::vector<uint8_t>& out) {
@@ -2916,6 +2996,132 @@ static void c0(Map& m, int f, tmap::Job& j, std::vector<uint8_t>& face) {
         std::memcpy(&face[I * 4], fh8, 4);
       }
   }
+}
+// glass maps (ip[11] bit1): every map pixel's offset to where it sat on frame 0, through this frame's kept triangle
+// (the tracker's own vertices and flags: affine from this frame's corners to frame 0's), in sprite px. Pixels without
+// a kept triangle take the normalised Gaussian mean of the offsets around them (sigma 1.5, 3 .. 48 sprite px, each on
+// a grid of sigma / 1.5 sprite px, until the body and 2 px around it are covered), then everything is blurred by 0.6
+// sprite px. Written as 1/16 sprite px + 32768, big-endian: bytes 0,1 = x, 2,3 = y
+struct GlassIn {
+  const int16_t* q0; const int16_t* dv; const uint8_t* ok;  // dv: this frame's nv x 2; ok: this frame's flag bits (null = all kept)
+  const int32_t* tri; int nv, nt, k, fw, fh;
+  const uint8_t* rgba;  // this frame (fw x fh)
+};
+static void glass_grid(const std::vector<float>& v, const std::vector<float>& dx, const std::vector<float>& dy, int W, int H, int c,
+                       double sigma, std::vector<float>& w, std::vector<float>& ox, std::vector<float>& oy) {
+  const int gw = (W + c - 1) / c, gh = (H + c - 1) / c;
+  const size_t gn = (size_t)gw * gh;
+  std::vector<float> gv(gn, 0.f), gx(gn, 0.f), gy(gn, 0.f);
+  std::vector<int> cnt(gn, 0);
+  for (int Y = 0; Y < H; Y++)
+    for (int X = 0; X < W; X++) {
+      const size_t I = (size_t)Y * W + X, G = (size_t)(Y / c) * gw + X / c;
+      gv[G] += v[I]; gx[G] += dx[I] * v[I]; gy[G] += dy[I] * v[I]; cnt[G]++;
+    }
+  for (size_t G = 0; G < gn; G++) if (cnt[G]) { gv[G] /= cnt[G]; gx[G] /= cnt[G]; gy[G] /= cnt[G]; }
+  gauss_f32(gv.data(), gw, gh, sigma); gauss_f32(gx.data(), gw, gh, sigma); gauss_f32(gy.data(), gw, gh, sigma);
+  w.assign((size_t)W * H, 0.f); ox.assign(w.size(), 0.f); oy.assign(w.size(), 0.f);
+  for (int Y = 0; Y < H; Y++) {
+    const float fy = (Y + 0.5f) / c - 0.5f;
+    const int y0 = std::min(std::max((int)std::floor(fy), 0), gh - 1), y1 = std::min(y0 + 1, gh - 1);
+    const float ty = std::min(std::max(fy - (float)y0, 0.f), 1.f);
+    for (int X = 0; X < W; X++) {
+      const float fx = (X + 0.5f) / c - 0.5f;
+      const int x0 = std::min(std::max((int)std::floor(fx), 0), gw - 1), x1 = std::min(x0 + 1, gw - 1);
+      const float tx = std::min(std::max(fx - (float)x0, 0.f), 1.f);
+      const size_t a = (size_t)y0 * gw + x0, b = (size_t)y0 * gw + x1, cc = (size_t)y1 * gw + x0, d = (size_t)y1 * gw + x1;
+      auto bl = [&](const std::vector<float>& g) { return (g[a] * (1 - tx) + g[b] * tx) * (1 - ty) + (g[cc] * (1 - tx) + g[d] * tx) * ty; };
+      const size_t I = (size_t)Y * W + X;
+      w[I] = bl(gv); ox[I] = bl(gx); oy[I] = bl(gy);
+    }
+  }
+}
+void glass_disp(const GlassIn& g, std::vector<float>& DX, std::vector<float>& DY) {
+  const int k = g.k, W = g.fw * k, H = g.fh * k;
+  const size_t N = (size_t)W * H;
+  std::vector<float> V((size_t)g.nv * 2);
+  for (int i = 0; i < g.nv * 2; i++) V[i] = (g.q0[i] + g.dv[i]) / 16.0f;
+  std::vector<uint8_t> okv((size_t)g.nt, 1);
+  if (g.ok) for (int t = 0; t < g.nt; t++) okv[t] = (g.ok[t >> 3] >> (t & 7)) & 1;
+  std::vector<double> A((size_t)g.nt * 6, 0.0);
+  for (int t = 0; t < g.nt; t++) {
+    if (!okv[t]) continue;
+    double s[3][3], d[3][2];
+    for (int c = 0; c < 3; c++) {
+      const int vi = g.tri[t * 3 + c];
+      s[c][0] = V[vi * 2]; s[c][1] = V[vi * 2 + 1]; s[c][2] = 1.0;
+      d[c][0] = g.q0[vi * 2] / 16.0 / k; d[c][1] = g.q0[vi * 2 + 1] / 16.0 / k;
+    }
+    const double det = s[0][0] * (s[1][1] - s[2][1]) - s[0][1] * (s[1][0] - s[2][0]) + (s[1][0] * s[2][1] - s[2][0] * s[1][1]);
+    if (std::fabs(det) < 1e-3 * k * k / 4.0) { okv[t] = 0; continue; }
+    // solve [x y 1] * M = d for each output column (Cramer)
+    for (int o = 0; o < 2; o++) {
+      const double b0 = d[0][o], b1 = d[1][o], b2 = d[2][o];
+      const double m0 = (b0 * (s[1][1] - s[2][1]) - s[0][1] * (b1 - b2) + (b1 * s[2][1] - b2 * s[1][1])) / det;
+      const double m1 = (s[0][0] * (b1 - b2) - b0 * (s[1][0] - s[2][0]) + (s[1][0] * b2 - s[2][0] * b1)) / det;
+      const double m2 = (s[0][0] * (s[1][1] * b2 - s[2][1] * b1) - s[0][1] * (s[1][0] * b2 - s[2][0] * b1) + b0 * (s[1][0] * s[2][1] - s[2][0] * s[1][1])) / det;
+      A[(size_t)t * 6 + o * 3] = m0; A[(size_t)t * 6 + o * 3 + 1] = m1; A[(size_t)t * 6 + o * 3 + 2] = m2;
+    }
+  }
+  std::vector<int32_t> ids(N, -1);
+  fill_tris(V.data(), g.nt, g.tri, okv.data(), W, H, ids.data());
+  std::vector<float> v(N, 0.f);
+  DX.assign(N, 0.f); DY.assign(N, 0.f);
+  std::vector<uint8_t> done(N, 0);
+  for (int Y = 0; Y < H; Y++)
+    for (int X = 0; X < W; X++) {
+      const size_t I = (size_t)Y * W + X;
+      const int t = ids[I];
+      if (t < 0) continue;
+      const double* a = &A[(size_t)t * 6];
+      DX[I] = (float)(a[0] * X + a[1] * Y + a[2] - (double)X / k); DY[I] = (float)(a[3] * X + a[4] * Y + a[5] - (double)Y / k);
+      v[I] = 1.f; done[I] = 1;
+    }
+  // pixels that need a value: the body and 2 sprite px around it
+  std::vector<uint8_t> need(N, 0);
+  int nx0 = W, nx1 = -1, ny0 = H, ny1 = -1;
+  const int R = 2;
+  for (int y = 0; y < g.fh; y++)
+    for (int x = 0; x < g.fw; x++) {
+      if (g.rgba[((size_t)y * g.fw + x) * 4 + 3] == 0) continue;
+      for (int Y = std::max((y - R) * k, 0); Y < std::min((y + R + 1) * k, H); Y++)
+        for (int X = std::max((x - R) * k, 0); X < std::min((x + R + 1) * k, W); X++) need[(size_t)Y * W + X] = 1;
+      nx0 = std::min(nx0, std::max((x - R) * k, 0)); nx1 = std::max(nx1, std::min((x + R + 1) * k, W));
+      ny0 = std::min(ny0, std::max((y - R) * k, 0)); ny1 = std::max(ny1, std::min((y + R + 1) * k, H));
+    }
+  auto left = [&]() { for (size_t I = 0; I < N; I++) if (need[I] && !done[I]) return true; return false; };
+  static const double LEV[6] = {1.5, 3, 6, 12, 24, 48};
+  std::vector<float> w, ox, oy;
+  const std::vector<float> dx0 = DX, dy0 = DY;
+  for (double s : LEV) {
+    if (!left()) break;
+    const int c = k * std::max(1, (int)std::floor(s / 1.5));
+    glass_grid(v, dx0, dy0, W, H, c, s * k / c, w, ox, oy);
+    for (size_t I = 0; I < N; I++) {
+      if (done[I] || !(w[I] > 0.05f)) continue;
+      DX[I] = ox[I] / std::max(w[I], 1e-6f); DY[I] = oy[I] / std::max(w[I], 1e-6f); done[I] = 1;
+    }
+  }
+  if (nx1 > nx0 && ny1 > ny0) {
+    const int m = (int)std::ceil(0.6 * k * 4.0) + 1;
+    gauss_win(DX.data(), W, H, 0.6 * k, nx0 - m, nx1 + m, ny0 - m, ny1 + m);
+    gauss_win(DY.data(), W, H, 0.6 * k, nx0 - m, nx1 + m, ny0 - m, ny1 + m);
+  }
+}
+static inline void put_disp(uint8_t* p, float dx, float dy) {
+  const long x = std::min(65535L, std::max(0L, std::lround(dx * 16.0) + 32768)), y = std::min(65535L, std::max(0L, std::lround(dy * 16.0) + 32768));
+  p[0] = (uint8_t)(x >> 8); p[1] = (uint8_t)(x & 255); p[2] = (uint8_t)(y >> 8); p[3] = (uint8_t)(y & 255);
+}
+static void glass_frame(Map& m, int f, std::vector<uint8_t>& face) {
+  GlassIn g;
+  const size_t nb = ((size_t)m.nt + 7) / 8;
+  g.q0 = m.q0.data(); g.dv = &m.dv0[(size_t)f * m.nv * 2];
+  g.ok = m.ok0.size() >= (size_t)(f + 1) * nb ? &m.ok0[(size_t)f * nb] : nullptr;
+  g.tri = m.tri.data(); g.nv = m.nv; g.nt = m.nt; g.k = m.k; g.fw = m.fw; g.fh = m.fh; g.rgba = &m.frames[(size_t)f * m.fsz()];
+  std::vector<float> dx, dy;
+  glass_disp(g, dx, dy);
+  face.assign(dx.size() * 4, 0);
+  for (size_t I = 0; I < dx.size(); I++) put_disp(&face[I * 4], dx[I], dy[I]);
 }
 // aux values of one frame at sprite resolution (same steps as the game's Ruby ARCTeraBodyAux)
 static void edt1(const std::vector<double>& f, int n, std::vector<int>& v, std::vector<double>& z, std::vector<double>& d) {
@@ -3249,6 +3455,7 @@ static int frame0_ref(Map& m) {
     }
   }
   aux_frame(m, 0);
+  if (m.glass) glass_frame(m, 0, face);
   const int r = finish(m, 0, out, &face);
   mem_add(-(long long)N * 8);
   return r;
@@ -3798,6 +4005,7 @@ struct Pool {
     while (!j->step(5.0)) if (m.cancel.load()) { mem_add(-jm); return; }
     std::vector<uint8_t> face;
     if (m.v6) { c0(m, f, *j, face); aux_frame(m, f); }
+    if (m.glass) glass_frame(m, f, face);
     const int r = finish(m, f, j->out, m.v6 ? &face : nullptr);
     j.reset();
     mem_add(-jm);
@@ -3809,13 +4017,13 @@ struct Pool {
   // the worker that finished a phase's last task: the serial steps and the next phase
   void advance(Map& m) {
     if (m.cancel.load() || m.state.load() != 3) return;
-    if (m.phase == 0 && m.v6 && m.nf >= 2) {
+    if (m.phase == 0 && m.v6 && !m.glass && m.nf >= 2) {
       m.sm.assign(m.nf, {}); m.link.clear();
       open(m, 1, m.nf);
       return;
     }
     { std::lock_guard<std::mutex> lk(m.dm); m.drafts_gone = true; }
-    if (m.phase <= 1 && m.v6) {
+    if (m.phase <= 1 && m.v6 && !m.glass) {
       hold_apply(m);
       std::vector<std::vector<uint8_t>>().swap(m.sm); std::vector<uint8_t>().swap(m.link);
       if (m.nf >= 3) {
@@ -3890,7 +4098,8 @@ static Pool& pool() { static Pool* p = new Pool(); return *p; }
 
 extern "C" {
 // ip = int32[12] {frame_w, frame_h, nf, k, sid, threads, tmv_len, eyes_len, grad*1e6, lr*1000, urgent (1 = before the others),
-//                  flags (bit0 = v6 output TMA2: frame-0 facet attributes, facet atlases, aux atlases)}.
+//                  flags (bit0 = v6 output TMA2: frame-0 facet attributes, facet atlases, aux atlases; bit1 = glass: the facet
+//                  atlases hold frame-0 offsets, see glass_disp, and the still / one-frame passes are skipped)}.
 // handle > 0, 0 = refused
 TMAP_EXPORT int tmap_map_new(const int32_t* ip, const uint8_t* tmv, const char* par, const uint8_t* eyes, const char* path) {
   using namespace tmap::mp;
@@ -3915,6 +4124,7 @@ TMAP_EXPORT int tmap_map_new(const int32_t* ip, const uint8_t* tmv, const char* 
     for (int i = 0; i < nf; i++) m->ready[i].store(0);
     m->rows.assign((size_t)nf * 2, 0); m->crop.assign((size_t)nf * 4, 0); m->px.resize(nf);
     m->v6 = (ip[11] & 1) != 0;
+    m->glass = m->v6 && (ip[11] & 2) != 0;
     if (m->v6) {
       if (!tmv_mesh(*m)) return 0;
       m->fpx.resize(nf); m->apx.resize(nf); m->acrop.assign((size_t)nf * 6, 0);
@@ -4168,5 +4378,26 @@ TMAP_EXPORT int tmap_map_mem(int32_t* io) {
   long long a = g_mem.load(), b = g_peak.load();
   io[0] = (int32_t)(a >> 10); io[1] = (int32_t)(b >> 10);
   return 0;
+}
+// v12 check helper: glass offsets of one frame (map px grid, sprite px) from an inflated .tmv; out = 2 x (fh*k)*(fw*k) floats
+TMAP_EXPORT int tm_glass(const uint8_t* tmv, int len, const uint8_t* rgba, int fw, int fh, int f, float* out) {
+  using namespace tmap::mp;
+  try {
+    Map m;
+    m.tmv.assign(tmv, tmv + len);
+    uint16_t hk, nf; std::memcpy(&hk, &tmv[4], 2); std::memcpy(&nf, &tmv[10], 2);
+    m.k = hk; m.nf = nf; m.fw = fw; m.fh = fh;
+    if (!tmv_mesh(m) || f < 0 || f >= m.nf) return 12;
+    m.frames.assign(rgba, rgba + (size_t)fw * fh * 4);
+    GlassIn g;
+    const size_t nb = ((size_t)m.nt + 7) / 8;
+    g.q0 = m.q0.data(); g.dv = &m.dv0[(size_t)f * m.nv * 2];
+    g.ok = m.ok0.size() >= (size_t)(f + 1) * nb ? &m.ok0[(size_t)f * nb] : nullptr;
+    g.tri = m.tri.data(); g.nv = m.nv; g.nt = m.nt; g.k = m.k; g.fw = fw; g.fh = fh; g.rgba = m.frames.data();
+    std::vector<float> dx, dy;
+    glass_disp(g, dx, dy);
+    std::memcpy(out, dx.data(), dx.size() * 4); std::memcpy(out + dx.size(), dy.data(), dy.size() * 4);
+    return 0;
+  } catch (...) { return 19; }
 }
 }
