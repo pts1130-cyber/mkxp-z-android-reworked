@@ -7,4 +7,7 @@ LOCAL_SRC_FILES := arctmap/tmap.cpp
 LOCAL_CPPFLAGS := -std=c++17 -O3 -ffp-contract=off -fvisibility=hidden
 LOCAL_CPP_FEATURES := exceptions
 LOCAL_LDLIBS := -lm
+LOCAL_CPPFLAGS += -DARC_TMAP_WEBP
+LOCAL_C_INCLUDES += $(LOCAL_PATH)/SDL2_image/external/libwebp/src
+LOCAL_STATIC_LIBRARIES += webp
 include $(BUILD_SHARED_LIBRARY)

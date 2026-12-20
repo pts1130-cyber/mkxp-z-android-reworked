@@ -1,6 +1,9 @@
 // Tera body material map builder (port of build.py make_map). C++17, no dependencies.
 // Build with -ffp-contract=off so float32/float64 steps round like numpy (matters on arm64, which fuses by default).
 #include "tmap.h"
+#ifdef ARC_TMAP_WEBP
+#include "webp/decode.h"
+#endif
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -3490,6 +3493,16 @@ static int read_rgba(const std::string& path, std::vector<uint8_t>& rgba, int& w
     if (!ok) return 21;
   }
   static const uint8_t SIG[8] = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
+  if (!std::memcmp(f.data(), "RIFF", 4) && !std::memcmp(f.data() + 8, "WEBP", 4)) {
+#ifdef ARC_TMAP_WEBP
+    if (!WebPGetInfo(f.data(), f.size(), &w, &h) || w <= 0 || h <= 0) return 22;
+    rgba.resize((size_t)w * h * 4);
+    if (!WebPDecodeRGBAInto(f.data(), f.size(), rgba.data(), rgba.size(), w * 4)) return 22;
+    return 0;
+#else
+    return 22;
+#endif
+  }
   if (std::memcmp(f.data(), SIG, 8) != 0) return 22;
   int bd = 0, ct = 0, il = 0;
   uint8_t pal[256][4];
