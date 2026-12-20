@@ -291,9 +291,15 @@ jobs:
         run: |
           cd mkxp-z
           source windows/vars.sh
-          meson setup build
+          T=$(find windows -name "SDL2_image-*targets.cmake" | head -1)
+          EXTRA=$(grep -o "add_library(SDL2_image::[A-Za-z0-9_-]*" "$T" | sed 's/add_library(//' | grep -i -E "webp|sharpyuv" | sed "s/.*/'&'/" | paste -sd, -)
+          echo "webp targets: $EXTRA ($T)"
+          [ -n "$EXTRA" ] || { echo "::error title=webp::no webp target in $T"; exit 1; }
+          sed -i "s/'SDL2_image::jxl_dec-static'\]/'SDL2_image::jxl_dec-static', $EXTRA]/g" src/meson.build
+          grep -n "SDL2_image::webp" src/meson.build || { echo "::error title=webp::meson.build not patched"; exit 1; }
+          meson setup build > ../meson.log 2>&1 || { echo "::error title=meson::$(tail -n 25 ../meson.log | cut -c1-300 | sed ':a;N;$!ba;s/\n/%0A/g')"; exit 1; }
           cd build
-          ninja
+          ninja > ../../ninja.log 2>&1 || { echo "::error title=ninja::$(grep -n -i -E 'error|undefined' ../../ninja.log | tail -n 25 | cut -c1-300 | sed ':a;N;$!ba;s/\n/%0A/g')"; exit 1; }
           strip ./mkxp-z.exe
 
       - name: Prepare archive
