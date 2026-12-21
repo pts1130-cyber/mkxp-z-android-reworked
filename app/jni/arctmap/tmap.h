@@ -67,7 +67,7 @@ double hmix(uint32_t a, uint32_t b, uint32_t c);
 #else
 #define TMAP_EXPORT __attribute__((visibility("default")))
 #endif
-#define TMAP_VERSION 12
+#define TMAP_VERSION 13
 
 // C ABI (MiniFFI: integers and pointers only, <= 10 args; returns are numbers)
 // ip = int32[8] {buf_w, h, frame_w, k, sid, frame, src_x, flags}: rgba = buf_w x h pixels holding the frame at x = src_x
@@ -108,6 +108,11 @@ TMAP_EXPORT int tmap_map_cell(int map, int frame, int32_t* io);  // io int32[14]
 TMAP_EXPORT int tmap_map_cell_read(int map, int frame, int kind, uint8_t* out);  // kind 0 map, 1 facet, 2 aux
 // v12: triangle check on both axes of the frame-0 to frame change (not area alone); par "hole_grow 1"
 // v12: map flags bit1 = glass maps (facet atlases hold each pixel's offset to frame 0, 1/16 sprite px big-endian + 32768)
+// v13: map flags bit2 (with bits 0 and 1) = glass maps only: per frame the aux values (G = 255 where the glass shader keeps the
+// body: sprite alpha > 0 and no eye bit, else 0) and the frame-0 offsets at sprite px (the v12 facet atlas bytes at map px
+// (k x, k y)) over the aux box; no frame maps, no disk cache, no blob. All frames' aux values first (shown frame, then
+// playback order), then the offsets every 4th frame, every 2nd, the rest. tmap_map_ready bytes: bit0 aux, bit1 offsets;
+// tmap_map_cell io[6..11] = aux box (rows, crop, median 0 / count -1); tmap_map_cell_read kind 2 aux, kind 1 offsets (aux box size)
 TMAP_EXPORT int tm_glass(const uint8_t* tmv, int len, const uint8_t* rgba, int fw, int fh, int f, float* out);
 // v11: sprite sheet read (PNG decode, frame cut, picture key, frame-0 brightness spread) on a worker, frames handed to a map
 TMAP_EXPORT int tmap_prep_new(const int32_t* ip, const char* path, const int32_t* tab, const double* lut);

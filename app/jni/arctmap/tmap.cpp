@@ -2483,6 +2483,8 @@ struct Map {
   std::vector<uint8_t> blob;
   bool v6 = false;
   bool glass = false;  // facet atlases carry frame-0 offsets (glass_disp) instead of facet hashes
+  bool g13 = false;    // glass maps only (v13): aux values and sprite-px offsets per frame, nothing else
+  std::vector<std::vector<uint8_t>> dpx;  // v13 offsets per frame (aux box)
   int nv = 0, nt = 0;
   std::vector<int16_t> q0, dv, dv0;  // dv0 / ok0: the tracker's own values (other frames read these)
   std::vector<uint8_t> ok0;
@@ -2500,6 +2502,7 @@ struct Map {
     for (auto& p : px) n += (long long)p.size();
     for (auto& p : fpx) n += (long long)p.size();
     for (auto& p : apx) n += (long long)p.size();
+    for (auto& p : dpx) n += (long long)p.size();
     n += (long long)(out0.size() + ids0.size() * 4 + dv0.size() * 2 + ok0.size() + alev0.size());
     mem_add(-n);
   }
@@ -3212,6 +3215,79 @@ static void aux_frame(Map& m, int i) {
     o[I * 4 + 3] = mg > 1e-5 ? (uint8_t)(std::lround(-gy / mg * 127) + 128) : 128;
   }
   ac[0] = x0; ac[1] = y0; ac[2] = w; ac[3] = h; ac[4] = top; ac[5] = bot;
+}
+
+// ---- v13 glass maps only (see tmap.h)
+static bool eye_at(const Map& m, int f, int x, int y) {
+  if (m.eyes.empty()) return false;
+  const size_t rb = ((size_t)m.fw + 7) / 8, o = ((size_t)f * m.fh + y) * rb + (size_t)(x >> 3);
+  return o < m.eyes.size() && (m.eyes[o] & (0x80 >> (x & 7))) != 0;
+}
+static void g13_aux(Map& m, int f) {
+  aux_frame(m, f);
+  const int32_t* ac = &m.acrop[(size_t)f * 6];
+  if (ac[2] == 0) return;
+  const uint8_t* fr = &m.frames[(size_t)f * m.fsz()];
+  std::vector<uint8_t>& o = m.apx[f];
+  for (int r = 0; r < ac[3]; r++)
+    for (int q = 0; q < ac[2]; q++) {
+      const int x = ac[0] + q, y = ac[1] + r;
+      const bool in = x >= 0 && y >= 0 && x < m.fw && y < m.fh && fr[((size_t)y * m.fw + x) * 4 + 3] > 0 && !eye_at(m, f, x, y);
+      o[((size_t)r * ac[2] + q) * 4 + 1] = in ? 255 : 0;
+    }
+}
+// the frame's offsets on the k grid (glass_disp), kept at map px (k x, k y) of the aux box (edge map px outside the grid)
+static void g13_disp(Map& m, int f) {
+  const int fw = m.fw, fh = m.fh, k = m.k, W = fw * k, H = fh * k;
+  const uint8_t* fr = &m.frames[(size_t)f * m.fsz()];
+  int top = -1, bot = -1, left = fw, right = -1;
+  for (int y = 0; y < fh; y++) for (int x = 0; x < fw; x++) if (fr[((size_t)y * fw + x) * 4 + 3] > 127) { if (top < 0) top = y; bot = y; left = std::min(left, x); right = std::max(right, x); }
+  if (top < 0) return;
+  const int x0 = left - 1, y0 = top - 1, w = right - left + 3, h = bot - top + 3;
+  GlassIn g;
+  const size_t nb = ((size_t)m.nt + 7) / 8;
+  g.q0 = m.q0.data(); g.dv = &m.dv0[(size_t)f * m.nv * 2];
+  g.ok = m.ok0.size() >= (size_t)(f + 1) * nb ? &m.ok0[(size_t)f * nb] : nullptr;
+  g.tri = m.tri.data(); g.nv = m.nv; g.nt = m.nt; g.k = k; g.fw = fw; g.fh = fh; g.rgba = fr;
+  std::vector<float> dx, dy;
+  glass_disp(g, dx, dy);
+  if (m.cancel.load()) return;
+  std::vector<uint8_t>& o = m.dpx[f];
+  o.assign((size_t)w * h * 4, 0);
+  mem_add((long long)o.size());
+  for (int r = 0; r < h; r++) {
+    const int Y = std::min(std::max((y0 + r) * k, 0), H - 1);
+    for (int q = 0; q < w; q++) {
+      const int X = std::min(std::max((x0 + q) * k, 0), W - 1);
+      const size_t I = (size_t)Y * W + X;
+      put_disp(&o[((size_t)r * w + q) * 4], dx[I], dy[I]);
+    }
+  }
+}
+// aux values of every frame (shown frame, then playback order), then offsets every 4th frame, every 2nd, the rest;
+// offsets are tasks nf .. 2 nf - 1 (frame = task value - nf)
+static void g13_order(Map& m) {
+  m.order.clear();
+  for (int i = 0; i < m.nf; i++) m.order.push_back((m.start + i) % m.nf);
+  for (int pass = 0; pass < 3; pass++)
+    for (int i = 0; i < m.nf; i++) {
+      const bool take = pass == 0 ? i % 4 == 0 : (pass == 1 ? i % 4 == 2 : (i & 1) == 1);
+      if (take) m.order.push_back(m.nf + (m.start + i) % m.nf);
+    }
+}
+static void g13_task(Map& m, int t) {
+  if (t < m.nf) { g13_aux(m, t); m.ready[t].fetch_or(1); return; }
+  const int f = t - m.nf;
+  g13_disp(m, f);
+  if (m.cancel.load()) return;
+  m.ready[f].fetch_or(2);
+  m.done.fetch_add(1);
+}
+static void g13_end(Map& m) {
+  mem_add(-(long long)(m.frames.size() + m.tmv.size() + m.eyes.size() + m.dv0.size() * 2 + m.ok0.size()));
+  std::vector<uint8_t>().swap(m.frames); std::vector<uint8_t>().swap(m.tmv); std::vector<uint8_t>().swap(m.eyes);
+  std::vector<int16_t>().swap(m.dv0); std::vector<uint8_t>().swap(m.ok0);
+  std::vector<int16_t>().swap(m.dv); std::vector<int16_t>().swap(m.q0);
 }
 
 // chessboard distance to the nearest 0 entry (others start large)
@@ -3960,6 +4036,7 @@ struct Pool {
     cv.notify_all();
   }
   void check(Map& m) {
+    if (m.g13) { g13_order(m); open(m, 0, (int)m.order.size()); return; }
     uint32_t c = crc_more(0, m.ip.data(), m.ip.size() * 4);
     c = crc_more(c, m.tmv.data(), m.tmv.size());
     c = crc_more(c, m.par.data(), m.par.size());
@@ -4017,6 +4094,7 @@ struct Pool {
   // the worker that finished a phase's last task: the serial steps and the next phase
   void advance(Map& m) {
     if (m.cancel.load() || m.state.load() != 3) return;
+    if (m.g13) { g13_end(m); m.state = 4; return; }
     if (m.phase == 0 && m.v6 && !m.glass && m.nf >= 2) {
       m.sm.assign(m.nf, {}); m.link.clear();
       open(m, 1, m.nf);
@@ -4040,7 +4118,7 @@ struct Pool {
     if (!m.cancel.load()) save_cache(m);
   }
   void task(Map& m, int kind, int f) {
-    if (kind == 2) frame(m, f);
+    if (kind == 2) { if (m.g13) g13_task(m, f); else frame(m, f); }
     else if (kind == 3) still_mask(m, f == m.nf ? m.nf - 1 : f, f == m.nf ? 0 : f - 1, f == m.nf ? m.link : m.sm[f]);
     else despike_frame(m, f, m.fix[f]);
     const int nt = m.ntask;
@@ -4099,7 +4177,8 @@ static Pool& pool() { static Pool* p = new Pool(); return *p; }
 extern "C" {
 // ip = int32[12] {frame_w, frame_h, nf, k, sid, threads, tmv_len, eyes_len, grad*1e6, lr*1000, urgent (1 = before the others),
 //                  flags (bit0 = v6 output TMA2: frame-0 facet attributes, facet atlases, aux atlases; bit1 = glass: the facet
-//                  atlases hold frame-0 offsets, see glass_disp, and the still / one-frame passes are skipped)}.
+//                  atlases hold frame-0 offsets, see glass_disp, and the still / one-frame passes are skipped;
+//                  bit2 with bits 0 and 1 = v13 glass maps only, see tmap.h)}.
 // handle > 0, 0 = refused
 TMAP_EXPORT int tmap_map_new(const int32_t* ip, const uint8_t* tmv, const char* par, const uint8_t* eyes, const char* path) {
   using namespace tmap::mp;
@@ -4125,10 +4204,12 @@ TMAP_EXPORT int tmap_map_new(const int32_t* ip, const uint8_t* tmv, const char* 
     m->rows.assign((size_t)nf * 2, 0); m->crop.assign((size_t)nf * 4, 0); m->px.resize(nf);
     m->v6 = (ip[11] & 1) != 0;
     m->glass = m->v6 && (ip[11] & 2) != 0;
+    m->g13 = m->glass && (ip[11] & 4) != 0;
     if (m->v6) {
       if (!tmv_mesh(*m)) return 0;
       m->fpx.resize(nf); m->apx.resize(nf); m->acrop.assign((size_t)nf * 6, 0);
     }
+    if (m->g13) { m->dpx.resize(nf); m->path.clear(); }
     Pool& P = pool();
     std::lock_guard<std::mutex> lk(P.mu);
     if (!P.ensure(ip[5])) return 0;
@@ -4195,6 +4276,12 @@ TMAP_EXPORT int tmap_map_cell(int h, int f, int32_t* io) {
   if (!m) return 11;
   if (f < 0 || f >= m->nf) return 13;
   if (!m->ready[f].load()) return 14;
+  if (m->g13) {
+    for (int i = 0; i < 6; i++) io[i] = 0;
+    for (int i = 0; i < 6; i++) io[6 + i] = m->acrop[(size_t)f * 6 + i];
+    io[12] = 0; io[13] = -1;
+    return 0;
+  }
   std::lock_guard<std::mutex> lk(m->dm);
   if (m->drafts_gone) return 15;
   const int32_t* c = &m->crop[(size_t)f * 4];
@@ -4216,6 +4303,13 @@ TMAP_EXPORT int tmap_map_cell_read(int h, int f, int kind, uint8_t* out) {
   if (!m) return 11;
   if (f < 0 || f >= m->nf) return 13;
   if (!m->ready[f].load()) return 14;
+  if (m->g13) {
+    if (kind == 0) return 13;
+    if (!(m->ready[f].load() & (kind == 2 ? 1 : 2))) return 14;
+    const std::vector<uint8_t>& v = kind == 2 ? m->apx[f] : m->dpx[f];
+    if (!v.empty()) std::memcpy(out, v.data(), v.size());
+    return 0;
+  }
   std::lock_guard<std::mutex> lk(m->dm);
   if (m->drafts_gone) return 15;
   if (kind > 0 && !m->v6) return 13;
