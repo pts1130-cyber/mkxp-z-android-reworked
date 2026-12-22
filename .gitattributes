@@ -9,3 +9,4 @@ app/jni/ruby-debug-errinfo.patch -text
 windows-engine/mesh3d-points.patch -text
 windows-engine/mesh3d-pass.patch -text
 windows-engine/mesh3d-depth.patch -text
+windows-engine/sprite-subpixel.patch -text

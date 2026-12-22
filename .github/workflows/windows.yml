@@ -241,6 +241,14 @@ jobs:
           git apply ../patchrepo/windows-engine/mesh3d-depth.patch
           git diff --stat
 
+      - name: Apply sprite subpixel position patch
+        shell: bash
+        run: |
+          cd mkxp-z
+          git apply --check ../patchrepo/windows-engine/sprite-subpixel.patch
+          git apply ../patchrepo/windows-engine/sprite-subpixel.patch
+          git diff --stat
+
       - name: Apply WebP transparent clear patch
         shell: bash
         run: |

@@ -110,10 +110,19 @@ public:
 	void setPixelUpscaleRule(int value);
 	int getPixelUpscaleRule() const;
 
+	/* While on, x and y keep their fraction and are drawn there unrounded */
+	bool isSubpixel() const { return subpixel; }
+	void setSubpixel(bool value);
+	double getXF() const;
+	double getYF() const;
+	void setXF(double value);
+	void setYF(double value);
+
 	void initDynAttribs();
 
 private:
 	SpritePrivate *p;
+	bool subpixel;
 
 	void draw();
 	void onGeometryChange(const Scene::Geometry &);

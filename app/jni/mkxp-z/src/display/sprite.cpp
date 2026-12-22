@@ -55,6 +55,8 @@ struct SpritePrivate
     
     Quad quad;
     Transform trans;
+    /* x and y as given, while subpixel is on */
+    double subX, subY;
     
     Rect *srcRect;
     sigslot::connection srcRectCon;
@@ -129,6 +131,8 @@ struct SpritePrivate
     
     SpritePrivate()
     : bitmap(0),
+    subX(0),
+    subY(0),
     srcRect(&tmp.rect),
     mirrored(false),
     bushDepth(0),
@@ -265,6 +269,20 @@ struct SpritePrivate
         self.setPos(trans.getPositionI() - (trans.getOriginI() + sceneOrig));
         self.w = bitmap->width();
         self.h = bitmap->height();
+        
+        /* A fractional position reaches into one more pixel */
+        const Vec2 &pos = trans.getPosition();
+        const Vec2i posI = trans.getPositionI();
+        if (pos.x != posI.x)
+        {
+            self.x -= pos.x < 0;
+            ++self.w;
+        }
+        if (pos.y != posI.y)
+        {
+            self.y -= pos.y < 0;
+            ++self.h;
+        }
         
         if (shader && shaderPad > 0)
         {
@@ -542,7 +560,7 @@ struct SpritePrivate
 };
 
 Sprite::Sprite(Viewport *viewport)
-: ViewportElement(viewport)
+: ViewportElement(viewport), subpixel(false)
 {
     p = new SpritePrivate;
     onGeometryChange(scene->getGeometry());
@@ -794,6 +812,66 @@ void Sprite::setY(int value)
     {
         p->wave.dirty = true;
         setSpriteY(value);
+    }
+}
+
+void Sprite::setSubpixel(bool value)
+{
+    guardDisposed();
+    
+    if (subpixel == value)
+        return;
+    
+    subpixel = value;
+    
+    if (value)
+    {
+        p->subX = p->trans.getPosition().x;
+        p->subY = p->trans.getPosition().y;
+        return;
+    }
+    
+    p->trans.setPosition(Vec2((int) p->subX, (int) p->subY));
+    p->wave.dirty = true;
+}
+
+double Sprite::getXF() const
+{
+    guardDisposed();
+    return p->subX;
+}
+
+double Sprite::getYF() const
+{
+    guardDisposed();
+    return p->subY;
+}
+
+void Sprite::setXF(double value)
+{
+    guardDisposed();
+    
+    if (p->subX == value)
+        return;
+    
+    p->subX = value;
+    p->trans.setPosition(Vec2((float) value, p->trans.getPosition().y));
+}
+
+void Sprite::setYF(double value)
+{
+    guardDisposed();
+    
+    if (p->subY == value)
+        return;
+    
+    p->subY = value;
+    p->trans.setPosition(Vec2(p->trans.getPosition().x, (float) value));
+    
+    if (rgssVer >= 2)
+    {
+        p->wave.dirty = true;
+        setSpriteY((int) value);
     }
 }
 

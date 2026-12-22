@@ -1,0 +1,217 @@
+diff --git a/binding/sprite-binding.cpp b/binding/sprite-binding.cpp
+index ea50823..df9905c 100644
+--- a/binding/sprite-binding.cpp
++++ b/binding/sprite-binding.cpp
+@@ -67,8 +67,58 @@ DEF_GFX_PROP_OBJ_VAL(Sprite, Rect, SrcRect, "src_rect")
+ DEF_GFX_PROP_OBJ_VAL(Sprite, Color, Color, "color")
+ DEF_GFX_PROP_OBJ_VAL(Sprite, Tone, Tone, "tone")
+ 
+-DEF_GFX_PROP_I(Sprite, X)
+-DEF_GFX_PROP_I(Sprite, Y)
++/* Integer as ever; Float in and out while subpixel is on */
++#define DEF_SPRITE_POS(PropName) \
++RB_METHOD(SpriteGet##PropName) { \
++    RB_UNUSED_PARAM; \
++    Sprite *s = getPrivateData<Sprite>(self); \
++    if (s->isSubpixel()) { \
++        double value = 0; \
++        GUARD_EXC(value = s->get##PropName##F();) \
++        return rb_float_new(value); \
++    } \
++    int value = 0; \
++    GUARD_EXC(value = s->get##PropName();) \
++    return rb_fix_new(value); \
++} \
++RB_METHOD(SpriteSet##PropName) { \
++    rb_check_argc(argc, 1); \
++    Sprite *s = getPrivateData<Sprite>(self); \
++    if (s->isSubpixel()) { \
++        double value; \
++        rb_float_arg(*argv, &value); \
++        if (!(value > -2147483648.0 && value < 2147483647.0)) \
++            rb_raise(rb_eRangeError, "sprite position out of range"); \
++        GFX_GUARD_EXC(s->set##PropName##F(value);) \
++        return *argv; \
++    } \
++    int value; \
++    rb_int_arg(*argv, &value); \
++    GFX_GUARD_EXC(s->set##PropName(value);) \
++    return *argv; \
++}
++
++DEF_SPRITE_POS(X)
++DEF_SPRITE_POS(Y)
++
++#undef DEF_SPRITE_POS
++
++RB_METHOD(spriteGetSubpixel) {
++    RB_UNUSED_PARAM;
++    
++    return rb_bool_new(getPrivateData<Sprite>(self)->isSubpixel());
++}
++
++RB_METHOD(spriteSetSubpixel) {
++    rb_check_argc(argc, 1);
++    
++    Sprite *s = getPrivateData<Sprite>(self);
++    
++    GFX_GUARD_EXC(s->setSubpixel(RTEST(argv[0]));)
++    
++    return argv[0];
++}
++
+ DEF_GFX_PROP_I(Sprite, OX)
+ DEF_GFX_PROP_I(Sprite, OY)
+ DEF_GFX_PROP_I(Sprite, BushDepth)
+@@ -380,6 +430,8 @@ void spriteBindingInit() {
+     INIT_PROP_BIND(Sprite, SrcRect, "src_rect");
+     INIT_PROP_BIND(Sprite, X, "x");
+     INIT_PROP_BIND(Sprite, Y, "y");
++    _rb_define_method(klass, "subpixel", spriteGetSubpixel);
++    _rb_define_method(klass, "subpixel=", spriteSetSubpixel);
+     INIT_PROP_BIND(Sprite, OX, "ox");
+     INIT_PROP_BIND(Sprite, OY, "oy");
+     INIT_PROP_BIND(Sprite, ZoomX, "zoom_x");
+diff --git a/src/display/sprite.cpp b/src/display/sprite.cpp
+index df9f800..50e48c3 100644
+--- a/src/display/sprite.cpp
++++ b/src/display/sprite.cpp
+@@ -71,6 +71,8 @@ struct SpritePrivate
+     
+     Quad quad;
+     Transform trans;
++    /* x and y as given, while subpixel is on */
++    double subX, subY;
+     
+     Rect *srcRect;
+     FloatRect adjustedSrcRect;
+@@ -149,6 +151,8 @@ struct SpritePrivate
+     
+     SpritePrivate()
+     : bitmap(0),
++    subX(0),
++    subY(0),
+     srcRect(&tmp.rect),
+     mirrored(false),
+     bushDepth(0),
+@@ -420,6 +424,20 @@ struct SpritePrivate
+         IntRect self = adjustedSrcRect;
+         self.setPos(trans.getPositionI() + trans.getGlobalOffset() - trans.getAdjustedOriginI());
+         
++        /* A fractional position reaches into one more pixel */
++        const Vec2 &pos = trans.getPosition();
++        const Vec2i posI = trans.getPositionI();
++        if (pos.x != posI.x)
++        {
++            self.x -= pos.x < 0;
++            ++self.w;
++        }
++        if (pos.y != posI.y)
++        {
++            self.y -= pos.y < 0;
++            ++self.h;
++        }
++        
+         if (shader && shaderPad > 0)
+         {
+             self.x -= shaderPad;
+@@ -775,7 +793,7 @@ struct SpritePrivate
+ };
+ 
+ Sprite::Sprite(Viewport *viewport)
+-: ViewportElement(viewport)
++: ViewportElement(viewport), subpixel(false)
+ {
+     p = new SpritePrivate;
+     onGeometryChange(scene->getGeometry());
+@@ -1038,6 +1056,66 @@ void Sprite::setY(int value)
+         setSpriteY(value);
+ }
+ 
++void Sprite::setSubpixel(bool value)
++{
++    guardDisposed();
++    
++    if (subpixel == value)
++        return;
++    
++    subpixel = value;
++    
++    if (value)
++    {
++        p->subX = p->trans.getPosition().x;
++        p->subY = p->trans.getPosition().y;
++        return;
++    }
++    
++    p->trans.setPosition(Vec2((int) p->subX, (int) p->subY));
++    p->wave.dirty = true;
++}
++
++double Sprite::getXF() const
++{
++    guardDisposed();
++    return p->subX;
++}
++
++double Sprite::getYF() const
++{
++    guardDisposed();
++    return p->subY;
++}
++
++void Sprite::setXF(double value)
++{
++    guardDisposed();
++    
++    if (p->subX == value)
++        return;
++    
++    p->subX = value;
++    p->trans.setPosition(Vec2((float) value, p->trans.getPosition().y));
++}
++
++void Sprite::setYF(double value)
++{
++    guardDisposed();
++    
++    if (p->subY == value)
++        return;
++    
++    p->subY = value;
++    p->trans.setPosition(Vec2(p->trans.getPosition().x, (float) value));
++    
++    if (p->wave.active)
++        p->wave.dirty = true;
++    
++    if (rgssVer >= 2)
++        setSpriteY((int) value);
++}
++
+ void Sprite::setOX(int value)
+ {
+     guardDisposed();
+diff --git a/src/display/sprite.h b/src/display/sprite.h
+index 56a32b1..b30883a 100644
+--- a/src/display/sprite.h
++++ b/src/display/sprite.h
+@@ -110,10 +110,19 @@ public:
+ 	void setPixelUpscaleRule(int value);
+ 	int getPixelUpscaleRule() const;
+ 
++	/* While on, x and y keep their fraction and are drawn there unrounded */
++	bool isSubpixel() const { return subpixel; }
++	void setSubpixel(bool value);
++	double getXF() const;
++	double getYF() const;
++	void setXF(double value);
++	void setYF(double value);
++
+ 	void initDynAttribs();
+ 
+ private:
+ 	SpritePrivate *p;
++	bool subpixel;
+ 
+ 	void draw();
+ 	void onGeometryChange(const Scene::Geometry &);

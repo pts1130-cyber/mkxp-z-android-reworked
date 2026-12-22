@@ -67,8 +67,58 @@ DEF_GFX_PROP_OBJ_VAL(Sprite, Rect, SrcRect, "src_rect")
 DEF_GFX_PROP_OBJ_VAL(Sprite, Color, Color, "color")
 DEF_GFX_PROP_OBJ_VAL(Sprite, Tone, Tone, "tone")
 
-DEF_GFX_PROP_I(Sprite, X)
-DEF_GFX_PROP_I(Sprite, Y)
+/* Integer as ever; Float in and out while subpixel is on */
+#define DEF_SPRITE_POS(PropName) \
+RB_METHOD(SpriteGet##PropName) { \
+    RB_UNUSED_PARAM; \
+    Sprite *s = getPrivateData<Sprite>(self); \
+    if (s->isSubpixel()) { \
+        double value = 0; \
+        GUARD_EXC(value = s->get##PropName##F();) \
+        return rb_float_new(value); \
+    } \
+    int value = 0; \
+    GUARD_EXC(value = s->get##PropName();) \
+    return rb_fix_new(value); \
+} \
+RB_METHOD(SpriteSet##PropName) { \
+    rb_check_argc(argc, 1); \
+    Sprite *s = getPrivateData<Sprite>(self); \
+    if (s->isSubpixel()) { \
+        double value; \
+        rb_float_arg(*argv, &value); \
+        if (!(value > -2147483648.0 && value < 2147483647.0)) \
+            rb_raise(rb_eRangeError, "sprite position out of range"); \
+        GFX_GUARD_EXC(s->set##PropName##F(value);) \
+        return *argv; \
+    } \
+    int value; \
+    rb_int_arg(*argv, &value); \
+    GFX_GUARD_EXC(s->set##PropName(value);) \
+    return *argv; \
+}
+
+DEF_SPRITE_POS(X)
+DEF_SPRITE_POS(Y)
+
+#undef DEF_SPRITE_POS
+
+RB_METHOD(spriteGetSubpixel) {
+    RB_UNUSED_PARAM;
+    
+    return rb_bool_new(getPrivateData<Sprite>(self)->isSubpixel());
+}
+
+RB_METHOD(spriteSetSubpixel) {
+    rb_check_argc(argc, 1);
+    
+    Sprite *s = getPrivateData<Sprite>(self);
+    
+    GFX_GUARD_EXC(s->setSubpixel(RTEST(argv[0]));)
+    
+    return argv[0];
+}
+
 DEF_GFX_PROP_I(Sprite, OX)
 DEF_GFX_PROP_I(Sprite, OY)
 DEF_GFX_PROP_I(Sprite, BushDepth)
@@ -365,6 +415,8 @@ void spriteBindingInit() {
     INIT_PROP_BIND(Sprite, SrcRect, "src_rect");
     INIT_PROP_BIND(Sprite, X, "x");
     INIT_PROP_BIND(Sprite, Y, "y");
+    _rb_define_method(klass, "subpixel", spriteGetSubpixel);
+    _rb_define_method(klass, "subpixel=", spriteSetSubpixel);
     INIT_PROP_BIND(Sprite, OX, "ox");
     INIT_PROP_BIND(Sprite, OY, "oy");
     INIT_PROP_BIND(Sprite, ZoomX, "zoom_x");
