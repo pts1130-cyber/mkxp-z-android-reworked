@@ -1,8 +1,8 @@
 diff --git a/binding/sprite-binding.cpp b/binding/sprite-binding.cpp
-index ea50823..df9905c 100644
+index ea50823..0ebcc7e 100644
 --- a/binding/sprite-binding.cpp
 +++ b/binding/sprite-binding.cpp
-@@ -67,8 +67,58 @@ DEF_GFX_PROP_OBJ_VAL(Sprite, Rect, SrcRect, "src_rect")
+@@ -67,8 +67,62 @@ DEF_GFX_PROP_OBJ_VAL(Sprite, Rect, SrcRect, "src_rect")
  DEF_GFX_PROP_OBJ_VAL(Sprite, Color, Color, "color")
  DEF_GFX_PROP_OBJ_VAL(Sprite, Tone, Tone, "tone")
  
@@ -10,19 +10,20 @@ index ea50823..df9905c 100644
 -DEF_GFX_PROP_I(Sprite, Y)
 +/* Integer as ever; Float in and out while subpixel is on */
 +#define DEF_SPRITE_POS(PropName) \
-+RB_METHOD(SpriteGet##PropName) { \
++RB_METHOD_GUARD(SpriteGet##PropName) { \
 +    RB_UNUSED_PARAM; \
 +    Sprite *s = getPrivateData<Sprite>(self); \
 +    if (s->isSubpixel()) { \
 +        double value = 0; \
-+        GFX_GUARD_EXC(value = s->get##PropName##F();) \
++        value = s->get##PropName##F(); \
 +        return rb_float_new(value); \
 +    } \
 +    int value = 0; \
-+    GFX_GUARD_EXC(value = s->get##PropName();) \
++    value = s->get##PropName(); \
 +    return rb_fix_new(value); \
 +} \
-+RB_METHOD(SpriteSet##PropName) { \
++RB_METHOD_GUARD_END \
++RB_METHOD_GUARD(SpriteSet##PropName) { \
 +    rb_check_argc(argc, 1); \
 +    Sprite *s = getPrivateData<Sprite>(self); \
 +    if (s->isSubpixel()) { \
@@ -37,20 +38,22 @@ index ea50823..df9905c 100644
 +    rb_int_arg(*argv, &value); \
 +    GFX_GUARD_EXC(s->set##PropName(value);) \
 +    return *argv; \
-+}
++} \
++RB_METHOD_GUARD_END
 +
 +DEF_SPRITE_POS(X)
 +DEF_SPRITE_POS(Y)
 +
 +#undef DEF_SPRITE_POS
 +
-+RB_METHOD(spriteGetSubpixel) {
++RB_METHOD_GUARD(spriteGetSubpixel) {
 +    RB_UNUSED_PARAM;
 +    
 +    return rb_bool_new(getPrivateData<Sprite>(self)->isSubpixel());
 +}
++RB_METHOD_GUARD_END
 +
-+RB_METHOD(spriteSetSubpixel) {
++RB_METHOD_GUARD(spriteSetSubpixel) {
 +    rb_check_argc(argc, 1);
 +    
 +    Sprite *s = getPrivateData<Sprite>(self);
@@ -59,11 +62,12 @@ index ea50823..df9905c 100644
 +    
 +    return argv[0];
 +}
++RB_METHOD_GUARD_END
 +
  DEF_GFX_PROP_I(Sprite, OX)
  DEF_GFX_PROP_I(Sprite, OY)
  DEF_GFX_PROP_I(Sprite, BushDepth)
-@@ -380,6 +430,8 @@ void spriteBindingInit() {
+@@ -380,6 +434,8 @@ void spriteBindingInit() {
      INIT_PROP_BIND(Sprite, SrcRect, "src_rect");
      INIT_PROP_BIND(Sprite, X, "x");
      INIT_PROP_BIND(Sprite, Y, "y");
