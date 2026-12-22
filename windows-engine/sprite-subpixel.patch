@@ -15,11 +15,11 @@ index ea50823..df9905c 100644
 +    Sprite *s = getPrivateData<Sprite>(self); \
 +    if (s->isSubpixel()) { \
 +        double value = 0; \
-+        GUARD_EXC(value = s->get##PropName##F();) \
++        GFX_GUARD_EXC(value = s->get##PropName##F();) \
 +        return rb_float_new(value); \
 +    } \
 +    int value = 0; \
-+    GUARD_EXC(value = s->get##PropName();) \
++    GFX_GUARD_EXC(value = s->get##PropName();) \
 +    return rb_fix_new(value); \
 +} \
 +RB_METHOD(SpriteSet##PropName) { \
