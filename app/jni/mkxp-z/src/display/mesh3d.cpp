@@ -135,40 +135,92 @@ bool loadDepthFuns()
 	return df.ok;
 }
 
-/* One depth buffer for every target; GLES2 needs it to match the target size */
+/* Depth buffers by target size (GLES2 needs the size to match the target). A few are kept so
+ * that drawing into pictures of different sizes in turn does not make a new one every time */
 struct DepthBuffer
 {
 	GLuint id;
 	int w, h;
-} depthRB;
+	unsigned used;
+};
+
+enum { DepthKeep = 8 };
+/* 16 bit depth: 2 bytes a pixel, so at most about 48 MB besides the buffer in use */
+const long long DepthKeepPixels = 24LL * 1000 * 1000;
+
+DepthBuffer depthKept[DepthKeep];
+DepthBuffer depthRB;
+unsigned depthTick;
+
+void dropDepth(DepthBuffer &d)
+{
+	if (d.id)
+		df.DeleteRenderbuffers(1, &d.id);
+	d.id = 0;
+	d.w = d.h = 0;
+}
+
+DepthBuffer *findDepth(int w, int h)
+{
+	for (int i = 0; i < DepthKeep; ++i)
+		if (depthKept[i].id && depthKept[i].w == w && depthKept[i].h == h)
+			return &depthKept[i];
+
+	/* Make room: a free slot, and the other buffers within the pixel budget (oldest go first) */
+	const long long need = (long long) w * h;
+	for (;;)
+	{
+		long long total = 0;
+		DepthBuffer *slot = 0, *old = 0;
+		for (int i = 0; i < DepthKeep; ++i)
+		{
+			DepthBuffer &d = depthKept[i];
+			if (!d.id)
+			{
+				slot = &d;
+				continue;
+			}
+			total += (long long) d.w * d.h;
+			if (!old || (int) (depthTick - d.used) > (int) (depthTick - old->used))
+				old = &d;
+		}
+
+		if (!old || (slot && total + need <= DepthKeepPixels))
+		{
+			df.GenRenderbuffers(1, &slot->id);
+			df.BindRenderbuffer(GL_RENDERBUFFER, slot->id);
+			df.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+			df.BindRenderbuffer(GL_RENDERBUFFER, 0);
+			slot->w = w;
+			slot->h = h;
+			return slot;
+		}
+
+		dropDepth(*old);
+	}
+}
 
 bool bindDepth(int w, int h)
 {
-	if (depthRB.id && (depthRB.w != w || depthRB.h != h))
+	for (int attempt = 0; attempt < 2; ++attempt)
 	{
-		df.DeleteRenderbuffers(1, &depthRB.id);
-		depthRB.id = 0;
-	}
+		DepthBuffer *d = findDepth(w, h);
+		d->used = ++depthTick;
+		depthRB = *d;
 
-	if (!depthRB.id)
-	{
-		df.GenRenderbuffers(1, &depthRB.id);
-		df.BindRenderbuffer(GL_RENDERBUFFER, depthRB.id);
-		df.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
-		df.BindRenderbuffer(GL_RENDERBUFFER, 0);
-		depthRB.w = w;
-		depthRB.h = h;
-	}
+		df.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->id);
 
-	df.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRB.id);
+		if (df.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+			return true;
 
-	if (df.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-	{
+		/* A kept buffer may be stale (lost context): make it again once */
 		df.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
-		return false;
+		dropDepth(*d);
+		depthRB.id = 0;
+		depthRB.w = depthRB.h = 0;
 	}
 
-	return true;
+	return false;
 }
 
 void unbindDepth()

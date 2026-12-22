@@ -233,6 +233,14 @@ jobs:
           git apply ../patchrepo/windows-engine/mesh3d-pass.patch
           git diff --stat
 
+      - name: Apply mesh3d depth buffer cache patch
+        shell: bash
+        run: |
+          cd mkxp-z
+          git apply --check ../patchrepo/windows-engine/mesh3d-depth.patch
+          git apply ../patchrepo/windows-engine/mesh3d-depth.patch
+          git diff --stat
+
       - name: Apply WebP transparent clear patch
         shell: bash
         run: |

@@ -8,3 +8,4 @@ windows-engine/ruby-debug-errinfo.patch -text
 app/jni/ruby-debug-errinfo.patch -text
 windows-engine/mesh3d-points.patch -text
 windows-engine/mesh3d-pass.patch -text
+windows-engine/mesh3d-depth.patch -text
